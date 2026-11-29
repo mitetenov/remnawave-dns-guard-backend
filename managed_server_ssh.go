@@ -1,0 +1,125 @@
+package guard
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"errors"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+)
+
+func scanManagedServerHostKey(ctx context.Context, address managedServerAddress) (string, error) {
+	if !ansibleSupported {
+		return "", errors.New("подключение по SSH недоступно на этой платформе")
+	}
+	cmd := ansibleCommand(ctx, "ssh-keyscan", "-T", "6", "-p", strconv.Itoa(address.port), "-t", "ed25519,ecdsa,rsa", "--", address.host)
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "LC_ALL=C"}
+	output, err := cmd.Output()
+	if err == nil {
+		keys := map[string]string{}
+		for line := range strings.Lines(string(output)) {
+			fields := strings.Fields(line)
+			if len(fields) == 3 {
+				if key, valid := cleanSSHPublicKey(fields[1] + " " + fields[2]); valid {
+					keys[fields[1]] = key
+				}
+			}
+		}
+		for _, kind := range []string{"ssh-ed25519", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521", "ssh-rsa"} {
+			if key := keys[kind]; key != "" {
+				return key, nil
+			}
+		}
+	}
+	return "", errors.New("не удалось получить SSH-ключ хоста. Проверьте адрес и порт")
+}
+
+func managedServerFingerprint(key string) string {
+	_, encoded, _ := strings.Cut(key, " ")
+	data, _ := base64.StdEncoding.DecodeString(encoded)
+	digest := sha256.Sum256(data)
+	return "SHA256:" + base64.RawStdEncoding.EncodeToString(digest[:])
+}
+
+const installManagedServerKey = `set -eu
+umask 077
+IFS= read -r public_key
+mkdir -p "$HOME/.ssh"
+chmod 700 "$HOME/.ssh"
+key_file="$HOME/.ssh/authorized_keys"
+touch "$key_file"
+chmod 600 "$key_file"
+if ! grep -Fxq -- "$public_key" "$key_file"; then
+    printf '\n%s\n' "$public_key" >> "$key_file"
+fi
+`
+
+func registerManagedServerSSH(ctx context.Context, store *Store, address managedServerAddress, username, password, hostKey string) error {
+	runner := newManagedServerAnsible(store)
+	work, err := runner.createAnsibleWorkspace(ctx, managedServerHostAlias+" "+hostKey+"\n")
+	if err != nil {
+		return errors.New("не удалось подготовить SSH-ключ Ansible")
+	}
+	defer os.RemoveAll(work)
+	identity := &ansibleRunner{sshKey: filepath.Join(work, "login_key")}
+	key, err := identity.loginPublicKey(ctx)
+	if err != nil {
+		return errors.New("не удалось прочитать SSH-ключ Ansible")
+	}
+	askpass, closePassword, err := managedServerAskpass(ctx, work, password)
+	if err != nil {
+		return errors.New("не удалось подготовить вход по паролю")
+	}
+	base := []string{"-T", "-p", strconv.Itoa(address.port), "-l", username, "-o", "ConnectTimeout=8", "-o", "ClearAllForwardings=yes"}
+	knownHosts := filepath.Join(work, "known_hosts")
+	passwordArgs := append(pinnedSSHOptions(knownHosts, managedServerHostAlias, 1, "no"), base...)
+	passwordArgs = append(passwordArgs, "-o", "NumberOfPasswordPrompts=1", "-o", "PreferredAuthentications=password,keyboard-interactive",
+		"-o", "PubkeyAuthentication=no", "--", address.host, "sh -c '"+strings.ReplaceAll(installManagedServerKey, "'", "'\"'\"'")+"'")
+	install := ansibleCommand(ctx, "ssh", passwordArgs...)
+	install.Env = append([]string{"PATH=" + os.Getenv("PATH"), "LC_ALL=C"}, askpass...)
+	install.Stdin = strings.NewReader(key + "\n")
+	err = install.Run()
+	closePassword()
+	if err != nil {
+		return errors.New("не удалось установить SSH-ключ. Проверьте данные для входа и отпечаток SSH-хоста")
+	}
+	keyArgs := append(pinnedSSHOptions(knownHosts, managedServerHostAlias, 1, "yes"), base...)
+	keyArgs = append(keyArgs, "-i", identity.sshKey, "-o", "PreferredAuthentications=publickey", "--", address.host, "true")
+	verify := ansibleCommand(ctx, "ssh", keyArgs...)
+	verify.Env = []string{"PATH=" + os.Getenv("PATH"), "LC_ALL=C"}
+	if err := verify.Run(); err != nil {
+		return errors.New("ключ записан, но сервер отклонил проверочный SSH-вход по ключу")
+	}
+	return nil
+}
+
+func managedServerAskpass(ctx context.Context, work, password string) ([]string, func(), error) {
+	pipe := filepath.Join(work, "ssh-password")
+	cmd := ansibleCommand(ctx, "mkfifo", "-m", "600", pipe)
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH")}
+	if err := cmd.Run(); err != nil {
+		return nil, nil, err
+	}
+	helper := filepath.Join(work, "askpass")
+	const script = `#!/bin/sh
+IFS= read -r password < "$DNS_GUARD_SSH_PASSWORD_PIPE" || exit 1
+rm -f -- "$DNS_GUARD_SSH_PASSWORD_PIPE"
+printf '%s\n' "$password"
+`
+	if err := os.WriteFile(helper, []byte(script), 0o700); err != nil {
+		return nil, nil, err
+	}
+	// Open both ends so the password can wait in the pipe buffer for the askpass helper.
+	f, err := os.OpenFile(pipe, os.O_RDWR, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	if _, err := f.WriteString(password + "\n"); err != nil {
+		_ = f.Close()
+		return nil, nil, err
+	}
+	return []string{"SSH_ASKPASS=" + helper, "SSH_ASKPASS_REQUIRE=force", "DNS_GUARD_SSH_PASSWORD_PIPE=" + pipe}, func() { _ = f.Close() }, nil
+}

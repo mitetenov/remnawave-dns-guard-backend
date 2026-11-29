@@ -1,8 +1,7 @@
 package guard
 
 const probeSummaryColumns = "target_id,agent_id,failures,successes,last_checked_at,outcome,route_results"
-const probeEligibleTarget = `targets.manual_enabled=1 AND (targets.dns_action IS NULL OR targets.dns_action!='replace_ip')
- AND NOT EXISTS (SELECT 1 FROM replacement_jobs r WHERE r.target_id=targets.id AND r.stage IN ('retire','provision','enrollment','ansible','remnawave'))`
+const probeEligibleTarget = `targets.manual_enabled=1 AND (targets.dns_action IS NULL OR targets.dns_action!='replace_ip')`
 
 func (s *Store) targetProbeSummary(targetID any, pool row) probeSummary {
 	agents := s.all("SELECT * FROM agents ORDER BY id")

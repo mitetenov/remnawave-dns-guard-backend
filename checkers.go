@@ -239,7 +239,6 @@ func (a *App) recordProbe(target, pool, agent row, result Result, now float64) {
 		failures, successes, errorValue = int(num(check["failures"])), int(num(check["successes"])), reason
 	} else if result.OK {
 		failures, successes, outcome = 0, min(successes+1, int(num(pool["recovery_threshold"]))), true
-		s.exec("UPDATE server_orders SET verify_deadline=NULL WHERE target_id=? AND stage='verify' AND verify_deadline IS NOT NULL", target["id"])
 	} else {
 		if !knownErrors[reason] {
 			reason = "probe_failed"
@@ -254,15 +253,11 @@ func (a *App) recordProbe(target, pool, agent row, result Result, now float64) {
 		s.exec("UPDATE target_checks SET route_results=NULL WHERE target_id=? AND agent_id=?", target["id"], agentID)
 	}
 	summary := summarizeProbes(pool, s.all("SELECT * FROM agents ORDER BY id"), s.targetChecks(target["id"]), now)
-	binding := s.one(replacementObservedBindings+" WHERE b.target_id=? AND "+replacementObservedFilter, target["id"])
-	deadline := s.observeReplacement(target, pool, binding, summary, now)
 	status, update := summary.cachedUpdate(target)
 	s.updateCachedProbeTargets(update)
-	s.scheduleProbeRefresh(target["id"], nextProbeDeadline(summary.nextExpiry, deadline))
-	replacement := s.activeReplacement(target["id"])
-	replacementOwnsDNS := replacement != nil && !oneOf(str(replacement["stage"]), "preflight", "cleanup")
+	s.scheduleProbeRefresh(target["id"], summary.nextExpiry)
 	manualPending := target["dns_action"] != nil && !strings.HasPrefix(str(target["dns_action"]), "auto_")
-	if truth(pool["automation_enabled"]) && !manualPending && !replacementOwnsDNS {
+	if truth(pool["automation_enabled"]) && !manualPending {
 		if summary.Restore && truth(target["dns_present"]) && truth(pool["remnawave_host_disabled"]) {
 			s.exec("UPDATE pools SET remnawave_next_check=0 WHERE id=?", pool["id"])
 			a.reconciler.signal()

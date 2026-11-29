@@ -60,29 +60,28 @@ jobs:
           COOKIE_SECURE=true
           DATABASE_PATH=/data/guard.db
           EOF
-          docker compose config --format json | jq -e '
-            .services.backend.volumes | any(.[];
-              .target == "/run/dns-guard/replacement" and .type == "volume"
-              and .source == "guard-replacement" and .read_only)'
-          cat >> .env <<'EOF'
-          REPLACEMENT_HOST_DIR=./replacement-ci
-          REPLACEMENT_ANSIBLE_CERTBOT_EMAIL=admin@example.test
-          EOF
-          docker compose config --format json | jq -e '
-            .services.backend as $backend |
-            ($backend.environment.REPLACEMENT_ANSIBLE_CERTBOT_EMAIL == "admin@example.test")
-            and ($backend.volumes | any(.[];
-              .target == "/run/dns-guard/replacement" and .type == "bind"
-              and (.source | endswith("/replacement-ci")) and .read_only))'
-          docker compose -f docker-compose.yaml -f docker-compose.replacements.yaml config --quiet
+          docker compose config --quiet
 
   image-check:
     if: github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]')
     timeout-minutes: 15
     runs-on: ubuntu-26.04
+    outputs:
+      ansible_revision: ${{ steps.ansible.outputs.revision }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Resolve the Ansible repository revision
+        id: ansible
+        env:
+          ANSIBLE_REPO_TOKEN: ${{ secrets.ANSIBLE_REPO_TOKEN }}
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          revision=$(git -c credential.helper= \
+            -c 'credential.helper=!f() { if [ "$1" = get ]; then printf "username=x-access-token\npassword=%s\n" "$ANSIBLE_REPO_TOKEN"; fi; }; f' \
+            ls-remote --exit-code https://github.com/mitetenov/ansible.git HEAD | awk '$2 == "HEAD" {print $1}')
+          [[ "$revision" =~ ^[0-9a-f]{40}$ ]]
+          printf 'revision=%s\n' "$revision" >> "$GITHUB_OUTPUT"
       - name: Build image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -90,6 +89,7 @@ jobs:
           platforms: linux/amd64
           load: true
           tags: dns-guard-backend:ci
+          build-args: ANSIBLE_REVISION=${{ steps.ansible.outputs.revision }}
           secrets: |
             ansible_repo_token=${{ secrets.ANSIBLE_REPO_TOKEN }}
           cache-from: type=gha,scope=backend
@@ -161,6 +161,7 @@ jobs:
           platforms: linux/amd64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
+          build-args: ANSIBLE_REVISION=${{ needs.image-check.outputs.ansible_revision }}
           secrets: |
             ansible_repo_token=${{ secrets.ANSIBLE_REPO_TOKEN }}
           labels: ${{ steps.meta.outputs.labels }}

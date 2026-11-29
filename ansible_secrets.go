@@ -40,7 +40,7 @@ func validAnsibleVaultFile(file string) bool {
 		strings.TrimSpace(body) != "" && ansibleVaultPayload.MatchString(body)
 }
 
-func (a *replacementAnsible) vaultSettings() ansibleVaultSettings {
+func (a *ansibleRunner) vaultSettings() ansibleVaultSettings {
 	if a == nil || a.store == nil {
 		return ansibleVaultSettings{}
 	}
@@ -52,7 +52,7 @@ func (a *replacementAnsible) vaultSettings() ansibleVaultSettings {
 	}
 }
 
-func (a *replacementAnsible) withVaultPassword(work, password string) (*replacementAnsible, error) {
+func (a *ansibleRunner) withVaultPassword(work, password string) (*ansibleRunner, error) {
 	if password == "" {
 		return a, nil
 	}
@@ -64,19 +64,19 @@ func (a *replacementAnsible) withVaultPassword(work, password string) (*replacem
 	return &runner, nil
 }
 
-func (a *replacementAnsible) readAlloyVault(ctx context.Context, work, encrypted string) (map[string]string, error) {
+func (a *ansibleRunner) readAlloyVault(ctx context.Context, work, encrypted string) (map[string]string, error) {
 	file := filepath.Join(work, "grafana.vault")
 	if err := os.WriteFile(file, []byte(encrypted), 0o600); err != nil {
 		return nil, errors.New("cannot prepare Ansible Vault variables")
 	}
-	cmd := replacementCommand(ctx, "ansible-vault", "view", file)
+	cmd := ansibleCommand(ctx, "ansible-vault", "view", file)
 	cmd.Dir, cmd.Env = work, a.environment(work)
 	plain, err := cmd.Output()
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		return nil, errors.New("не удалось расшифровать Vault-файл Grafana. Проверьте файл и пароль в настройках Ansible")
+		return nil, errors.New("Не удалось расшифровать Vault-файл Grafana. Проверьте файл и пароль в настройках Ansible")
 	}
 	return parseAlloyVault(plain)
 }
@@ -159,13 +159,23 @@ func parseAlloyVaultAssignments(plain []byte) map[string]string {
 	return tokens
 }
 
-func (a *replacementAnsible) stageManagedLoginKey(ctx context.Context, path string) error {
+func (a *ansibleRunner) prepareLoginKey(ctx context.Context, work string) error {
+	path := filepath.Join(work, "login_key")
 	keyError := errors.New("cannot prepare Ansible SSH identity")
+	if a.sshKey != "" {
+		if err := os.Symlink(a.sshKey, path); err != nil {
+			return keyError
+		}
+		return nil
+	}
+	if a.store == nil {
+		return keyError
+	}
 	key := a.store.ansibleSSHIdentity("")
 	if key == "" {
 		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
-		cmd := replacementCommand(ctx, "ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "dns-guard-ansible", "-f", path)
+		cmd := ansibleCommand(ctx, "ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "dns-guard-ansible", "-f", path)
 		cmd.Env = []string{"PATH=" + os.Getenv("PATH")}
 		if err := cmd.Run(); err != nil {
 			return keyError
@@ -195,7 +205,7 @@ func (s *Store) ansibleSSHIdentity(candidate string) string {
 }
 
 func validAnsibleSSHIdentity(ctx context.Context, key string) bool {
-	if !replacementAnsibleSupported || len(key) > 16<<10 || strings.ContainsRune(key, '\x00') {
+	if !ansibleSupported || len(key) > 16<<10 || strings.ContainsRune(key, '\x00') {
 		return false
 	}
 	work, err := os.MkdirTemp("/tmp", "dns-guard-ssh-import-")
@@ -207,7 +217,7 @@ func validAnsibleSSHIdentity(ctx context.Context, key string) bool {
 	if err := os.WriteFile(path, []byte(key), 0o600); err != nil {
 		return false
 	}
-	runner := &replacementAnsible{sshKey: path}
+	runner := &ansibleRunner{sshKey: path}
 	_, err = runner.loginPublicKey(ctx)
 	return err == nil
 }

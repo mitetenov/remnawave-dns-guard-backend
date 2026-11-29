@@ -11,9 +11,9 @@ import (
 	"time"
 )
 
-const replacementAnsibleSupported = true
+const ansibleSupported = true
 
-func replacementCommand(ctx context.Context, name string, args ...string) *exec.Cmd {
+func ansibleCommand(ctx context.Context, name string, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.WaitDelay = 2 * time.Second
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}

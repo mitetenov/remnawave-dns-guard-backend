@@ -86,25 +86,8 @@ func (s *Store) initializeProbeRefresh() {
  OR NEW.proxy_url IS NOT OLD.proxy_url OR NEW.proxy_revision IS NOT OLD.proxy_revision
  OR NEW.proxy_applied_revision IS NOT OLD.proxy_applied_revision OR NEW.proxy_healthy IS NOT OLD.proxy_healthy
  OR NEW.proxy_checked_at IS NOT OLD.proxy_checked_at
- BEGIN ` + probeDirtyAgentSQL("NEW") + `; END;
-
- CREATE TRIGGER IF NOT EXISTS probe_binding_insert AFTER INSERT ON replacement_bindings
- BEGIN ` + probeDirtyTargetsSQL(referencedTarget) + `; END;
- CREATE TRIGGER IF NOT EXISTS probe_binding_update AFTER UPDATE OF enabled,blocked_since ON replacement_bindings
- WHEN NEW.enabled IS NOT OLD.enabled OR NEW.blocked_since IS NOT OLD.blocked_since
- BEGIN ` + probeDirtyTargetsSQL(referencedTarget) + `; END;
- CREATE TRIGGER IF NOT EXISTS probe_binding_delete AFTER DELETE ON replacement_bindings
- BEGIN ` + probeDirtyTargetsSQL(formerTarget) + `; END;
- CREATE TRIGGER IF NOT EXISTS probe_replacement_finished AFTER UPDATE OF stage ON replacement_jobs
- WHEN OLD.stage NOT IN ('complete','cancelled') AND NEW.stage IN ('complete','cancelled')
- BEGIN ` + probeDirtyTargetsSQL(referencedTarget) + `; END;
- CREATE TRIGGER IF NOT EXISTS probe_order_delete_started AFTER UPDATE OF stage ON server_orders
- WHEN OLD.stage!='deleting' AND NEW.stage='deleting'
- BEGIN ` + probeDirtyTargetsSQL(referencedTarget) + `; END;
- CREATE TRIGGER IF NOT EXISTS probe_order_delete_stopped AFTER UPDATE OF stage ON server_orders
- WHEN OLD.stage='deleting' AND NEW.stage!='deleting'
- BEGIN ` + probeDirtyTargetsSQL(formerTarget) + `; END;`)
-		// On startup re-evaluate cached evidence and replacement timers against
+ BEGIN ` + probeDirtyAgentSQL("NEW") + `; END;`)
+		// On startup re-evaluate cached evidence against
 		// the current clock, including databases upgraded from older versions.
 		s.exec(probeDirtyTargetsSQL("SELECT id FROM targets"))
 		s.exec(`INSERT INTO probe_agent_refresh(agent_id,due_at) SELECT id,0 FROM agents WHERE true
@@ -169,21 +152,15 @@ func (s *Store) refreshProbeTargets(now float64) {
  SELECT t.pool_id FROM probe_target_refresh r JOIN targets t ON t.id=r.target_id WHERE r.due_at<=?)`, now) {
 		pools[str(pool["id"])] = pool
 	}
-	bindings := map[string]row{}
-	for _, binding := range s.all(replacementObservedBindings+` JOIN probe_target_refresh r ON r.target_id=b.target_id
- WHERE r.due_at<=? AND `+replacementObservedFilter, now) {
-		bindings[str(binding["target_id"])] = binding
-	}
 	deadlines := make([]any, 0, 2*len(targets))
 	updates := []any{}
 	for _, target := range targets {
 		id := str(target["id"])
 		pool := pools[str(target["pool_id"])]
 		summary := summarizeProbes(pool, agents, checks[id], now)
-		replacementDeadline := s.observeReplacement(target, pool, bindings[id], summary, now)
 		_, update := summary.cachedUpdate(target)
 		updates = append(updates, update...)
-		if deadline := nextProbeDeadline(summary.nextExpiry, replacementDeadline); deadline != 0 {
+		if deadline := summary.nextExpiry; deadline != 0 {
 			deadlines = append(deadlines, id, deadline)
 		}
 	}
