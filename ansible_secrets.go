@@ -76,7 +76,7 @@ func (a *ansibleRunner) readAlloyVault(ctx context.Context, work, encrypted stri
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		return nil, errors.New("Не удалось расшифровать Vault-файл Grafana. Проверьте файл и пароль в настройках Ansible")
+		return nil, errors.New("не удалось расшифровать Vault-файл Grafana. Проверьте файл и пароль в настройках Ansible")
 	}
 	return parseAlloyVault(plain)
 }

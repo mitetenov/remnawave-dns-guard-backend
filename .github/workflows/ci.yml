@@ -70,6 +70,8 @@ jobs:
       ansible_revision: ${{ steps.ansible.outputs.revision }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Resolve the Ansible repository revision
         id: ansible
@@ -77,7 +79,9 @@ jobs:
           ANSIBLE_REPO_TOKEN: ${{ secrets.ANSIBLE_REPO_TOKEN }}
           GIT_TERMINAL_PROMPT: '0'
         run: |
-          revision=$(git -c credential.helper= \
+          set -euo pipefail
+          : "${ANSIBLE_REPO_TOKEN:?ANSIBLE_REPO_TOKEN is required}"
+          revision=$(git -C "$RUNNER_TEMP" -c credential.helper= \
             -c 'credential.helper=!f() { if [ "$1" = get ]; then printf "username=x-access-token\npassword=%s\n" "$ANSIBLE_REPO_TOKEN"; fi; }; f' \
             ls-remote --exit-code https://github.com/mitetenov/ansible.git HEAD | awk '$2 == "HEAD" {print $1}')
           [[ "$revision" =~ ^[0-9a-f]{40}$ ]]

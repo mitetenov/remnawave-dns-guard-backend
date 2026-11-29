@@ -70,7 +70,7 @@ func (a *ansibleRunner) environment(work string) []string {
 
 func (a *ansibleRunner) loginPublicKey(ctx context.Context) (string, error) {
 	if a == nil || !ansibleSupported {
-		return "", errors.New("Ansible runner is unavailable")
+		return "", errors.New("the Ansible runner is unavailable")
 	}
 	output, err := a.readLoginPublicKey(ctx)
 	if err != nil {
