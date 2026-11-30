@@ -88,41 +88,6 @@ func TestProbeRefreshProxyExpiryWithDirectRouteStillHealthy(t *testing.T) {
 	assertCachedProbeStatus(t, s, "suspect")
 }
 
-func TestProbeRefreshReplacementDeadlineAndNotification(t *testing.T) {
-	s := probeRefreshStore(t, 120)
-	now := float64(100000)
-	s.exec("UPDATE notification_control SET enabled=1")
-	s.exec("INSERT INTO targets (id,pool_id,name,ip,dns_present) VALUES ('target','pool','Target','1.1.1.1',0)")
-	s.exec("INSERT INTO replacement_bindings (target_id,provider,server_uuid,node_uuid,enabled) VALUES ('target','upcloud','server','node',1)")
-	s.exec("INSERT INTO agents (id,last_seen,healthy) VALUES ('a',?,1)", now)
-	s.exec("INSERT INTO target_checks (target_id,agent_id,failures,outcome,last_checked_at) VALUES ('target','a',3,0,?)", iso(fromSeconds(now)))
-	refreshProbeState(s, now)
-	assertCachedProbeStatus(t, s, "excluded")
-	if n := s.one("SELECT previous_status,status FROM notification_outbox"); n["previous_status"] != "healthy" || n["status"] != "excluded" {
-		t.Fatalf("missing durable exclusion notification: %v", n)
-	}
-	if since := s.one("SELECT blocked_since FROM replacement_bindings")["blocked_since"]; num(since) != now {
-		t.Fatalf("replacement timer started at %v, want %v", since, now)
-	}
-	for heartbeat := now + 60; heartbeat < now+replacementDelay.Seconds(); heartbeat += 60 {
-		s.exec("UPDATE agents SET last_seen=? WHERE id='a'", heartbeat)
-		refreshProbeState(s, heartbeat)
-	}
-	if j := s.one("SELECT id FROM replacement_jobs"); j != nil {
-		t.Fatal("replacement started before its deadline")
-	}
-	refreshProbeState(s, now+replacementDelay.Seconds())
-	if j := s.one("SELECT stage FROM replacement_jobs"); j["stage"] != "preflight" {
-		t.Fatalf("replacement did not start on its deadline: %v", j)
-	}
-	refreshProbeState(s, now+replacementDelay.Seconds()+1)
-	if messages := s.all("SELECT status,replacement_id FROM notification_outbox ORDER BY id"); len(messages) != 2 ||
-		messages[0]["status"] != "excluded" || messages[1]["status"] != "replacement_started" ||
-		messages[1]["replacement_id"] != s.one("SELECT id FROM replacement_jobs")["id"] {
-		t.Fatalf("expected one exclusion and one replacement start: %v", messages)
-	}
-}
-
 func TestProbeScheduleTracksNewAndResetTargets(t *testing.T) {
 	s := probeRefreshStore(t, 60)
 	a := &App{s: s}

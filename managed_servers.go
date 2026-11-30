@@ -1,0 +1,154 @@
+package guard
+
+import (
+	"context"
+	"net"
+	"net/http"
+	"net/netip"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const managedServerHostAlias = "dns-guard-server"
+
+type managedServerAddress struct {
+	host string
+	port int
+}
+
+func parseManagedServerAddress(value string) (managedServerAddress, bool) {
+	const defaultPort = 22
+	value = strings.TrimSpace(value)
+	host, port := value, defaultPort
+	switch {
+	case strings.HasPrefix(value, "[") && strings.HasSuffix(value, "]"):
+		host = value[1 : len(value)-1]
+		if ip, err := netip.ParseAddr(host); err != nil || !ip.Is6() {
+			return managedServerAddress{}, false
+		}
+	case strings.Contains(value, ":"):
+		if _, err := netip.ParseAddr(value); err != nil {
+			var portText string
+			host, portText, err = net.SplitHostPort(value)
+			if err != nil || strings.HasPrefix(portText, "+") {
+				return managedServerAddress{}, false
+			}
+			port, err = strconv.Atoi(portText)
+			if err != nil || port < 1 || port > 65535 {
+				return managedServerAddress{}, false
+			}
+		}
+	}
+	if ip, err := netip.ParseAddr(host); err == nil && ip.Zone() == "" {
+		return managedServerAddress{ip.Unmap().String(), port}, true
+	}
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	if len(host) == 0 || len(host) > 253 {
+		return managedServerAddress{}, false
+	}
+	for _, label := range strings.Split(host, ".") {
+		if !managedHostLabel.MatchString(label) {
+			return managedServerAddress{}, false
+		}
+	}
+	return managedServerAddress{host, port}, true
+}
+
+func (s *Store) initializeManagedServers() {
+	s.exec(`CREATE TABLE IF NOT EXISTS managed_servers (
+ id TEXT PRIMARY KEY, host TEXT NOT NULL, port INTEGER NOT NULL, username TEXT NOT NULL,
+ host_key TEXT NOT NULL, created_at TEXT NOT NULL,
+ role TEXT, run_status TEXT, run_error TEXT, run_started_at TEXT, run_finished_at TEXT,
+ UNIQUE(host, port, username));`)
+	s.exec(`UPDATE managed_servers SET run_status='failed',run_error='Работа backend прервалась',run_finished_at=? WHERE run_status='running'`, iso(time.Now()))
+}
+
+const managedServerPublicColumns = "id,host,port,username,created_at,role,run_status,run_error,run_started_at,run_finished_at"
+
+func (a *App) managedServerRoutes() {
+	a.route("GET /api/servers", "ui", func(w http.ResponseWriter, r *http.Request) any {
+		return a.withStore(func() any {
+			return a.s.all("SELECT " + managedServerPublicColumns + " FROM managed_servers ORDER BY created_at DESC,id")
+		})
+	})
+	a.route("GET /api/servers/roles", "ui", func(w http.ResponseWriter, r *http.Request) any {
+		w.Header().Set("Cache-Control", "no-store")
+		roles, err := managedServerRoles(newManagedServerAnsible(a.s).repoDir)
+		if err != nil {
+			fail(http.StatusServiceUnavailable, err.Error())
+		}
+		return roles
+	})
+	a.route("POST /api/servers/{id}/ansible", "ui", func(w http.ResponseWriter, r *http.Request) any {
+		var data struct {
+			Role      string `json:"role"`
+			Variables string `json:"variables"`
+		}
+		bodyObject(w, r, &data, []string{"role"})
+		return a.serverRuns.start(r.PathValue("id"), data.Role, data.Variables)
+	})
+	a.route("POST /api/servers/host-key", "ui", func(w http.ResponseWriter, r *http.Request) any {
+		var data struct {
+			Address string `json:"address"`
+		}
+		bodyObject(w, r, &data, []string{"address"})
+		address, valid := parseManagedServerAddress(data.Address)
+		if !valid {
+			invalid("address")
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+		defer cancel()
+		key, err := scanManagedServerHostKey(ctx, address)
+		if err != nil {
+			fail(http.StatusBadGateway, err.Error())
+		}
+		return row{"key": key, "fingerprint": managedServerFingerprint(key)}
+	})
+	a.route("POST /api/servers", "ui", func(w http.ResponseWriter, r *http.Request) any {
+		data := struct {
+			Address  string `json:"address"`
+			Username string `json:"username"`
+			Password string `json:"password"`
+			HostKey  string `json:"host_key"`
+		}{Username: "root"}
+		bodyObject(w, r, &data, []string{"address", "password", "host_key"})
+		address, valid := parseManagedServerAddress(data.Address)
+		if !valid {
+			invalid("address")
+		}
+		username := strings.TrimSpace(data.Username)
+		if !managedSSHUser.MatchString(username) {
+			invalid("username")
+		}
+		if len(data.Password) == 0 || len(data.Password) > 1000 || strings.ContainsAny(data.Password, "\x00\r\n") {
+			invalid("password")
+		}
+		hostKey, valid := cleanSSHPublicKey(data.HostKey)
+		if !valid {
+			invalid("host_key")
+		}
+		registration := net.JoinHostPort(address.host, strconv.Itoa(address.port)) + "@" + username
+		if _, running := a.serverRegistrations.LoadOrStore(registration, true); running {
+			fail(http.StatusConflict, "Подключение к этому серверу уже выполняется")
+		}
+		defer a.serverRegistrations.Delete(registration)
+		lookup := "SELECT " + managedServerPublicColumns + " FROM managed_servers WHERE host=? AND port=? AND username=?"
+		a.withStore(func() any {
+			if a.s.one(lookup, address.host, address.port, username) != nil {
+				fail(http.StatusConflict, "Сервер с этим адресом и логином уже добавлен")
+			}
+			return nil
+		})
+		ctx, cancel := context.WithTimeout(r.Context(), 40*time.Second)
+		defer cancel()
+		if err := registerManagedServerSSH(ctx, a.s, address, username, data.Password, hostKey); err != nil {
+			fail(http.StatusBadGateway, err.Error())
+		}
+		return a.withStore(func() any {
+			a.s.exec(`INSERT INTO managed_servers (id,host,port,username,host_key,created_at) VALUES (?,?,?,?,?,?)
+ ON CONFLICT(host,port,username) DO NOTHING`, uid(), address.host, address.port, username, hostKey, iso(time.Now()))
+			return a.s.one(lookup, address.host, address.port, username)
+		})
+	})
+}

@@ -204,8 +204,8 @@ func (s *Store) initialize(c Config) (err error) {
 		}
 	}
 	s.initializeCheckers()
-	s.initializeReplacements()
-	s.initializeOrders()
+	s.retireHostingAutomation()
+	s.initializeManagedServers()
 	revision := authRevision(c)
 	previous := s.one("SELECT value FROM settings WHERE key='auth_revision'")
 	if previous == nil || !constantEqual(str(previous["value"]), revision) {
@@ -225,3 +225,17 @@ func (s *Store) initialize(c Config) (err error) {
 	return nil
 }
 func safeDBError(p any) error { return fmt.Errorf("cannot open or migrate SQLite database") }
+
+func (s *Store) retireHostingAutomation() {
+	// Older databases have these triggers on tables that the DNS and probe code still updates.
+	s.exec(`DROP TRIGGER IF EXISTS replacement_reset_pool;
+ DROP TRIGGER IF EXISTS replacement_reset_target;
+ DROP TRIGGER IF EXISTS probe_binding_insert;
+ DROP TRIGGER IF EXISTS probe_binding_update;
+ DROP TRIGGER IF EXISTS probe_binding_delete;
+ DROP TRIGGER IF EXISTS probe_replacement_finished;
+ DROP TRIGGER IF EXISTS probe_order_delete_started;
+ DROP TRIGGER IF EXISTS probe_order_delete_stopped;
+ DROP TRIGGER IF EXISTS notification_replacement_start;
+ DROP TRIGGER IF EXISTS notification_replacement_progress;`)
+}
