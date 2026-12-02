@@ -204,6 +204,7 @@ func (s *Store) initialize(c Config) (err error) {
 		}
 	}
 	s.initializeCheckers()
+	s.initializeBridges()
 	s.retireHostingAutomation()
 	s.initializeManagedServers()
 	revision := authRevision(c)

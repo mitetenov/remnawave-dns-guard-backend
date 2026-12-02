@@ -115,7 +115,9 @@ func (a *App) poolRoutes() {
 			id := r.PathValue("id")
 			pool := a.pool(id)
 			view := a.s.poolProbeView(pool, "*")
-			return view.targetViews(a.s.all("SELECT * FROM targets WHERE pool_id=? ORDER BY name", id))
+			targets := view.targetViews(a.s.all("SELECT * FROM targets WHERE pool_id=? ORDER BY name", id))
+			a.s.addBridgeViews(targets, pool, view.agents)
+			return targets
 		})
 	})
 	a.route("POST /api/pools/{id}/targets", "ui", func(w http.ResponseWriter, r *http.Request) any {
@@ -179,6 +181,7 @@ func (a *App) poolRoutes() {
 				fail(409, "Добавьте или включите хотя бы один узел для проверки")
 			}
 			startedAt := time.Now()
+			a.s.exec("UPDATE bridge_probes SET next_due=0 WHERE target_id IN (SELECT id FROM targets WHERE pool_id=?)", id)
 			a.s.exec("UPDATE target_checks SET next_due=0 WHERE target_id IN (SELECT id FROM targets WHERE pool_id=? AND manual_enabled=1)", id)
 			targets := []string{}
 			for _, target := range a.s.all("SELECT id FROM targets WHERE pool_id=? AND "+probeEligibleTarget+" ORDER BY id", id) {
