@@ -41,6 +41,7 @@ func supportsProbeProfile(version string, profile Profile) bool {
 
 func (a *App) agentRoutes() {
 	a.checkerProxyRoutes()
+	a.bridgeRoutes()
 	a.route("GET /api/agents", "ui", func(w http.ResponseWriter, r *http.Request) any {
 		return a.withStore(func() any { return a.s.checkerViews() })
 	})
@@ -62,6 +63,13 @@ func (a *App) agentRoutes() {
 				jobs = a.pollChecker(data)
 			})
 			response := row{"jobs": jobs, "poll_after_seconds": 10}
+			if agentVersionAtLeast(data.Version, 9) && directReady(a.checker(data.AgentID)) {
+				a.s.transaction(func() {
+					if diagnostics := a.s.bridgeJobs("ingress", data.AgentID, nowSeconds()); len(diagnostics) > 0 {
+						response["bridge_jobs"] = diagnostics
+					}
+				})
+			}
 			if len(jobs) > 0 {
 				// Refill completed work immediately; idle polls retain their backoff.
 				response["poll_after_seconds"] = 0

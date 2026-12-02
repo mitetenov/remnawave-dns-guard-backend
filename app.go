@@ -303,9 +303,11 @@ func (view probeSnapshot) targetViews(rows []row) []row {
 	return out
 }
 func (a *App) targetView(t row) row {
-	pool := a.s.one("SELECT id,interval_seconds,failure_threshold,recovery_threshold FROM pools WHERE id=?", t["pool_id"])
+	pool := a.s.one("SELECT id,interval_seconds,failure_threshold,recovery_threshold,profile FROM pools WHERE id=?", t["pool_id"])
 	view := a.s.probeView([]row{pool}, "SELECT * FROM target_checks WHERE target_id=?", t["id"])
-	return view.targetViews([]row{t})[0]
+	targets := view.targetViews([]row{t})
+	a.s.addBridgeViews(targets, pool, view.agents)
+	return targets[0]
 }
 func (a *App) settingsView() row {
 	s := a.s
