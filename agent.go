@@ -65,7 +65,7 @@ func (a *App) agentRoutes() {
 			response := row{"jobs": jobs, "poll_after_seconds": 10}
 			if agentVersionAtLeast(data.Version, 9) && directReady(a.checker(data.AgentID)) {
 				a.s.transaction(func() {
-					if diagnostics := a.s.bridgeJobs("ingress", data.AgentID, nowSeconds()); len(diagnostics) > 0 {
+					if diagnostics := a.s.bridgeJobs("ingress", data.AgentID, nowSeconds(), agentVersionAtLeast(data.Version, 10)); len(diagnostics) > 0 {
 						response["bridge_jobs"] = diagnostics
 					}
 				})
