@@ -67,6 +67,7 @@ func (a *App) agentRoutes() {
 				a.s.transaction(func() {
 					if diagnostics := a.s.bridgeJobs("ingress", data.AgentID, nowSeconds(), agentVersionAtLeast(data.Version, 10)); len(diagnostics) > 0 {
 						response["bridge_jobs"] = diagnostics
+						response["bridge_batch_results"] = true
 					}
 				})
 			}

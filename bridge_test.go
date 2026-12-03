@@ -11,7 +11,7 @@ import (
 // Exercise the same authenticated endpoints used by both worker roles and the UI.
 func TestBridgePathIsIndependentFromDNS(t *testing.T) {
 	a, _ := panelTestApp(t)
-	call := func(method, path string, payload any) row {
+	request := func(method, path string, payload any) *httptest.ResponseRecorder {
 		t.Helper()
 		body, err := json.Marshal(payload)
 		if err != nil {
@@ -23,6 +23,11 @@ func TestBridgePathIsIndependentFromDNS(t *testing.T) {
 		r.Header.Set("X-Requested-With", "DNSGuard")
 		w := httptest.NewRecorder()
 		a.Handler().ServeHTTP(w, r)
+		return w
+	}
+	call := func(method, path string, payload any) row {
+		t.Helper()
+		w := request(method, path, payload)
 		var result row
 		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &result) != nil {
 			t.Fatalf("%s returned %d %s", path, w.Code, w.Body)
@@ -38,7 +43,11 @@ func TestBridgePathIsIndependentFromDNS(t *testing.T) {
 	configure := func() { call("PUT", "/api/targets/bridge/bridge", cfg) }
 	configure()
 	bridgePoll := func(id string) []any {
-		return call("POST", "/api/bridge/poll", row{"agent_id": id, "control_ok": true})["jobs"].([]any)
+		response := call("POST", "/api/bridge/poll", row{"agent_id": id, "control_ok": true})
+		if response["bridge_batch_results"] != true {
+			t.Fatal("bridge poll did not advertise batch reports")
+		}
+		return response["jobs"].([]any)
 	}
 	if len(bridgePoll("unassigned")) != 0 {
 		t.Fatal("misassigned bridge job")
@@ -101,15 +110,43 @@ func TestBridgePathIsIndependentFromDNS(t *testing.T) {
 	if truth(view["failures"]) || truth(view["successes"]) || view["dns_pending_action"] != nil || !truth(view["dns_present"]) || s.one("SELECT * FROM target_checks WHERE outcome IS NOT NULL") != nil {
 		t.Fatal("segment failure changed DNS evidence")
 	}
-	other := call("POST", "/api/agent/poll", row{"agent_id": "other", "version": "1.10.0", "control_ok": true})["bridge_jobs"].([]any)
-	if len(other) != 2 {
-		t.Fatal("expected both checker legs")
+	checker := call("POST", "/api/agent/poll", row{"agent_id": "other", "version": "1.11.0", "control_ok": true})
+	other := checker["bridge_jobs"].([]any)
+	if len(other) != 2 || checker["bridge_batch_results"] != true {
+		t.Fatal("expected both checker legs and batch reporting")
 	}
+	var observations []row
 	for _, raw := range other {
 		job := raw.(map[string]any)
-		if job["leg"] == "direct_node" && !report("other", "direct_node", job["job_id"], "ok") {
-			t.Fatal("second direct result rejected")
+		leg, reason := "ingress", "control_unhealthy"
+		if job["leg"] == "direct_node" {
+			leg, reason = "direct_node", "ok"
 		}
+		observations = append(observations, row{"job_id": job["job_id"], "leg": leg, "reason": reason})
+	}
+	const batchPath = "/api/bridge/results"
+	for _, malformed := range []any{
+		nil, []row{}, []row{observations[0], observations[0], observations[0], observations[0], observations[0]},
+		[]row{observations[0], {"job_id": "bad", "leg": "ingress", "reason": "bogus"}},
+		[]row{observations[0], {"job_id": nil, "leg": "upstream", "reason": "ok"}},
+		[]row{observations[0], {"job_id": "bad", "leg": "upstream", "reason": "ok", "extra": "field"}},
+	} {
+		if w := request("POST", batchPath, row{"agent_id": "other", "results": malformed}); w.Code != 422 {
+			t.Fatalf("malformed batch returned %d", w.Code)
+		}
+	}
+	batch := func(agentID string, observations []row) float64 {
+		return call("POST", batchPath, row{"agent_id": agentID, "results": observations})["accepted"].(float64)
+	}
+	if batch("ru", observations) != 0 {
+		t.Fatal("foreign batch consumed leases")
+	}
+	mixed := append([]row{{"job_id": "stale", "leg": "direct_node", "reason": "ok"}, observations[0]}, observations...)
+	if batch("other", mixed) != 2 || batch("other", mixed) != 0 {
+		t.Fatal("expected two fresh leases and an idempotent replay")
+	}
+	if got := s.one("SELECT outcome FROM bridge_probes WHERE agent_id='other' AND leg='ingress'"); got["outcome"] != "unknown" {
+		t.Fatal("batch lost the post-probe control verdict", got)
 	}
 	directViews := a.targetView(a.target("bridge"))["bridge"].(row)["direct_node"].([]row)
 	if len(directViews) != 2 {

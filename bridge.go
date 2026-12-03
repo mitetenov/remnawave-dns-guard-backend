@@ -2,6 +2,8 @@ package guard
 
 import "net/http"
 
+const maxBridgeJobs = 4
+
 type bridgeConfig struct {
 	AgentID     string `json:"agent_id"`
 	ServerIP    string `json:"server_ip"`
@@ -51,7 +53,7 @@ func (s *Store) bridgeJobs(primaryLeg, agentID string, now float64, includeDirec
  SELECT targets.id,?,? FROM bridge_configs b JOIN targets ON targets.id=b.target_id
  WHERE `+probeEligibleTarget+` AND (?!='upstream' OR b.agent_id=?)`, leg, agentID, leg, agentID)
 	}
-	capacity := 4 - int(num(s.one(`SELECT count(*) n FROM bridge_probes
+	capacity := maxBridgeJobs - int(num(s.one(`SELECT count(*) n FROM bridge_probes
  WHERE (leg=? OR (? AND leg='direct_node')) AND agent_id=? AND lease_until>?`, primaryLeg, includeDirectNode, agentID, now)["n"]))
 	if capacity <= 0 {
 		return jobs
@@ -136,7 +138,7 @@ func (a *App) bridgeRoutes() {
 					jobs = a.s.bridgeJobs("upstream", poll.AgentID, now, false)
 				}
 			})
-			return row{"jobs": jobs}
+			return row{"jobs": jobs, "bridge_batch_results": true}
 		})
 	})
 	a.route("POST /api/bridge/result", "agent", func(w http.ResponseWriter, r *http.Request) any {
@@ -147,25 +149,63 @@ func (a *App) bridgeRoutes() {
 			Reason  string `json:"reason"`
 		}
 		bodyObject(w, r, &data, []string{"agent_id", "leg", "job_id", "reason"})
-		if !oneOf(data.Leg, "ingress", "upstream", "direct_node") || !oneOf(data.Reason, "ok", "timeout", "connection_refused", "connection_failed", "control_unhealthy", "unexpected_reply") {
+		if !validBridgeObservation(data.Leg, data.Reason) {
 			invalid("result")
 		}
 		return a.withStore(func() any {
-			now := nowSeconds()
-			outcome := "failure"
-			switch data.Reason {
-			case "ok":
-				outcome = "success"
-			case "control_unhealthy":
-				outcome = "unknown"
-			}
-			result := a.s.exec(`UPDATE bridge_probes SET checked=?,outcome=?,reason=?,job_id=NULL,lease_until=NULL
- WHERE job_id=? AND leg=? AND agent_id=? AND lease_until>?`, now, outcome, data.Reason, data.JobID, data.Leg, data.AgentID, now)
-			n, err := result.RowsAffected()
-			mustErr(err)
-			return row{"accepted": n == 1}
+			return row{"accepted": a.s.recordBridgeObservation(data.AgentID, data.JobID, data.Leg, data.Reason, nowSeconds())}
 		})
 	})
+	a.route("POST /api/bridge/results", "agent", func(w http.ResponseWriter, r *http.Request) any {
+		var data struct {
+			AgentID string              `json:"agent_id"`
+			Results []map[string]string `json:"results"`
+		}
+		bodyObject(w, r, &data, []string{"agent_id", "results"})
+		if !agentPattern.MatchString(data.AgentID) || !textLength(data.AgentID, 1, 100) {
+			invalid("agent_id")
+		}
+		if len(data.Results) < 1 || len(data.Results) > maxBridgeJobs {
+			invalid("results")
+		}
+		for _, result := range data.Results {
+			if len(result) != 3 || !textLength(result["job_id"], 1, 128) || !validBridgeObservation(result["leg"], result["reason"]) {
+				invalid("results")
+			}
+		}
+		return a.withStore(func() any {
+			accepted := 0
+			a.s.transaction(func() {
+				now := nowSeconds()
+				for _, result := range data.Results {
+					if a.s.recordBridgeObservation(data.AgentID, result["job_id"], result["leg"], result["reason"], now) {
+						accepted++
+					}
+				}
+			})
+			return row{"accepted": accepted}
+		})
+	})
+}
+
+func validBridgeObservation(leg, reason string) bool {
+	return oneOf(leg, "ingress", "upstream", "direct_node") &&
+		oneOf(reason, "ok", "timeout", "connection_refused", "connection_failed", "control_unhealthy", "unexpected_reply")
+}
+
+func (s *Store) recordBridgeObservation(agentID, jobID, leg, reason string, now float64) bool {
+	outcome := "failure"
+	switch reason {
+	case "ok":
+		outcome = "success"
+	case "control_unhealthy":
+		outcome = "unknown"
+	}
+	result := s.exec(`UPDATE bridge_probes SET checked=?,outcome=?,reason=?,job_id=NULL,lease_until=NULL
+ WHERE job_id=? AND leg=? AND agent_id=? AND lease_until>?`, now, outcome, reason, jobID, leg, agentID, now)
+	n, err := result.RowsAffected()
+	mustErr(err)
+	return n == 1
 }
 
 func (s *Store) addBridgeViews(targets []row, pool row, agents []row) {
