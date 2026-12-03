@@ -56,7 +56,15 @@ func TestBridgePathIsIndependentFromDNS(t *testing.T) {
 	if _, ok := poll("1.8.0")["bridge_jobs"]; ok {
 		t.Fatal("legacy checker received bridge protocol")
 	}
-	in := poll("1.9.0")["bridge_jobs"].([]any)[0].(map[string]any)
+	legacy := poll("1.9.0")["bridge_jobs"].([]any)
+	if len(legacy) != 1 || legacy[0].(map[string]any)["leg"] != nil {
+		t.Fatal("1.9 checker received mixed jobs")
+	}
+	old := a.targetView(a.target("bridge"))["bridge"].(row)["direct_node"].([]row)[0]
+	if old["reason"] != "agent_update_required" || truth(old["fresh"]) {
+		t.Fatal("incorrect state for older checker", old)
+	}
+	in := legacy[0].(map[string]any)
 	if in["ip"] != "1.1.1.1" || in["port"] != float64(443) || in["obfs_password"] != nil {
 		t.Fatal("wrong ingress job")
 	}
@@ -66,12 +74,25 @@ func TestBridgePathIsIndependentFromDNS(t *testing.T) {
 	if report("ru", "ingress", up["job_id"], "ok") || report("ru", "upstream", up["job_id"], "ok") {
 		t.Fatal("wrong source accepted")
 	}
-	configure() // An idempotent save must preserve both leases.
+	direct := poll("1.10.0")["bridge_jobs"].([]any)[0].(map[string]any)
+	if direct["leg"] != "direct_node" || direct["ip"] != cfg.ServerIP || direct["port"] != float64(cfg.ServerPort) ||
+		direct["transport"] != "udp" || direct["obfs_password"] != p.ObfsPassword {
+		t.Fatal("wrong direct endpoint")
+	}
+	if report("edge", "direct_node", direct["job_id"], "ok") || report("ru", "ingress", direct["job_id"], "ok") ||
+		!report("ru", "direct_node", direct["job_id"], "connection_refused") || report("ru", "direct_node", direct["job_id"], "ok") {
+		t.Fatal("direct lease was not bound to its source and leg")
+	}
+	configure() // An idempotent save must preserve observations and leases.
 	if !report("ru", "ingress", in["job_id"], "ok") || !report("edge", "upstream", up["job_id"], "timeout") || report("edge", "upstream", up["job_id"], "ok") {
 		t.Fatal("incorrect lease consumption")
 	}
 	view := a.targetView(a.target("bridge"))
 	bridge := view["bridge"].(row)
+	bypass := bridge["direct_node"].([]row)[0]
+	if bypass["reason"] != "connection_refused" || bypass["outcome"] != "failure" || !truth(bypass["fresh"]) {
+		t.Fatalf("incorrect direct observation: %+v", bypass)
+	}
 	entry := bridge["ingress"].([]row)[0]
 	exit := bridge["upstream"].(row)
 	if entry["outcome"] != "success" || !truth(entry["fresh"]) || exit["outcome"] != "failure" || !truth(exit["fresh"]) || truth(view["probe_fresh"]) {
@@ -79,6 +100,29 @@ func TestBridgePathIsIndependentFromDNS(t *testing.T) {
 	}
 	if truth(view["failures"]) || truth(view["successes"]) || view["dns_pending_action"] != nil || !truth(view["dns_present"]) || s.one("SELECT * FROM target_checks WHERE outcome IS NOT NULL") != nil {
 		t.Fatal("segment failure changed DNS evidence")
+	}
+	other := call("POST", "/api/agent/poll", row{"agent_id": "other", "version": "1.10.0", "control_ok": true})["bridge_jobs"].([]any)
+	if len(other) != 2 {
+		t.Fatal("expected both checker legs")
+	}
+	for _, raw := range other {
+		job := raw.(map[string]any)
+		if job["leg"] == "direct_node" && !report("other", "direct_node", job["job_id"], "ok") {
+			t.Fatal("second direct result rejected")
+		}
+	}
+	directViews := a.targetView(a.target("bridge"))["bridge"].(row)["direct_node"].([]row)
+	if len(directViews) != 2 {
+		t.Fatal("missing checker observations")
+	}
+	for _, item := range directViews {
+		if (item["agent_id"] == "other") != (item["outcome"] == "success") {
+			t.Fatal("checker results mixed", item)
+		}
+	}
+	s.exec("UPDATE agents SET healthy=0 WHERE id='ru'")
+	if s.one("SELECT 1 FROM bridge_probes WHERE agent_id='ru' AND leg='direct_node'") != nil {
+		t.Fatal("invalidated checker retained direct measurement")
 	}
 	s.exec("UPDATE bridge_observers SET last_seen=0")
 	if truth(a.targetView(a.target("bridge"))["bridge"].(row)["upstream"].(row)["fresh"]) {

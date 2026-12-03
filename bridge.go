@@ -31,40 +31,49 @@ func (s *Store) initializeBridges() {
  BEGIN DELETE FROM bridge_probes WHERE target_id IN (SELECT id FROM targets WHERE pool_id=NEW.id); END;
  CREATE TRIGGER IF NOT EXISTS invalidate_bridge_ingress AFTER UPDATE OF last_seen,healthy,direct_enabled ON agents
  WHEN NEW.last_seen-OLD.last_seen>90 OR NEW.healthy IS NOT OLD.healthy OR NEW.direct_enabled IS NOT OLD.direct_enabled
- BEGIN DELETE FROM bridge_probes WHERE leg='ingress' AND agent_id=NEW.id; END;`)
+ BEGIN DELETE FROM bridge_probes WHERE leg='ingress' AND agent_id=NEW.id; END;
+ CREATE TRIGGER IF NOT EXISTS invalidate_direct_node AFTER UPDATE OF last_seen,healthy,direct_enabled,version ON agents
+ WHEN NEW.last_seen-OLD.last_seen>90 OR NEW.healthy IS NOT OLD.healthy OR
+ NEW.direct_enabled IS NOT OLD.direct_enabled OR NEW.version IS NOT OLD.version
+ BEGIN DELETE FROM bridge_probes WHERE leg='direct_node' AND agent_id=NEW.id; END;`)
 }
 
 // Diagnostics have their own leases and observations. Neither participant in
 // this protocol can submit a segment result as evidence for a DNS decision.
-func (s *Store) bridgeJobs(leg, agentID string, now float64) []row {
+func (s *Store) bridgeJobs(primaryLeg, agentID string, now float64, includeDirectNode bool) []row {
 	jobs := []row{}
-	filter := ""
-	args := []any{leg, agentID}
-	if leg == "upstream" {
-		filter = " AND b.agent_id=?"
-		args = append(args, agentID)
+	legs := []string{primaryLeg}
+	if includeDirectNode {
+		legs = append(legs, "direct_node")
 	}
-	s.exec(`INSERT OR IGNORE INTO bridge_probes(target_id,leg,agent_id)
+	for _, leg := range legs {
+		s.exec(`INSERT OR IGNORE INTO bridge_probes(target_id,leg,agent_id)
  SELECT targets.id,?,? FROM bridge_configs b JOIN targets ON targets.id=b.target_id
- WHERE `+probeEligibleTarget+filter, args...)
-	capacity := 4 - int(num(s.one("SELECT count(*) n FROM bridge_probes WHERE leg=? AND agent_id=? AND lease_until>?", leg, agentID, now)["n"]))
+ WHERE `+probeEligibleTarget+` AND (?!='upstream' OR b.agent_id=?)`, leg, agentID, leg, agentID)
+	}
+	capacity := 4 - int(num(s.one(`SELECT count(*) n FROM bridge_probes
+ WHERE (leg=? OR (? AND leg='direct_node')) AND agent_id=? AND lease_until>?`, primaryLeg, includeDirectNode, agentID, now)["n"]))
 	if capacity <= 0 {
 		return jobs
 	}
-	for _, task := range s.all(`SELECT d.target_id,t.ip,b.server_ip,b.ingress_port,b.server_port,b.transport,p.interval_seconds,p.profile
+	for _, task := range s.all(`SELECT d.target_id,d.leg,t.ip,b.server_ip,b.ingress_port,b.server_port,b.transport,p.interval_seconds,p.profile
  FROM bridge_probes d JOIN bridge_configs b ON b.target_id=d.target_id
  JOIN targets t ON t.id=d.target_id JOIN pools p ON p.id=t.pool_id
- WHERE d.leg=? AND d.agent_id=? AND d.next_due<=? AND (d.job_id IS NULL OR d.lease_until<=?)
+ WHERE (d.leg=? OR (? AND d.leg='direct_node')) AND d.agent_id=? AND d.next_due<=? AND (d.job_id IS NULL OR d.lease_until<=?)
  AND t.manual_enabled=1 AND (t.dns_action IS NULL OR t.dns_action!='replace_ip')
- ORDER BY d.next_due,d.target_id LIMIT ?`, leg, agentID, now, now, capacity) {
+ ORDER BY d.next_due,d.target_id,d.leg LIMIT ?`, primaryLeg, includeDirectNode, agentID, now, now, capacity) {
 		id := uid()
+		leg := str(task["leg"])
 		ip, port := task["ip"], task["ingress_port"]
-		if leg == "upstream" {
+		if leg != "ingress" {
 			ip, port = task["server_ip"], task["server_port"]
 		}
 		s.exec("UPDATE bridge_probes SET job_id=?,lease_until=?,next_due=? WHERE target_id=? AND leg=? AND agent_id=?", id, now+60, now+max(10, num(task["interval_seconds"])), task["target_id"], leg, agentID)
 		job := row{"job_id": id, "ip": ip, "port": port, "transport": task["transport"]}
-		if leg == "upstream" && task["transport"] == "udp" && task["profile"] != nil {
+		if leg == "direct_node" {
+			job["leg"] = leg
+		}
+		if leg != "ingress" && task["transport"] == "udp" && task["profile"] != nil {
 			profile := s.profile(task)
 			if profile.Protocol == "hysteria2" && profile.Obfs == "salamander" {
 				job["obfs_password"] = profile.ObfsPassword
@@ -124,7 +133,7 @@ func (a *App) bridgeRoutes() {
 				}
 				a.s.exec("INSERT INTO bridge_observers(id,last_seen,healthy) VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET last_seen=excluded.last_seen,healthy=excluded.healthy", poll.AgentID, now, poll.Healthy)
 				if poll.Healthy {
-					jobs = a.s.bridgeJobs("upstream", poll.AgentID, now)
+					jobs = a.s.bridgeJobs("upstream", poll.AgentID, now, false)
 				}
 			})
 			return row{"jobs": jobs}
@@ -138,7 +147,7 @@ func (a *App) bridgeRoutes() {
 			Reason  string `json:"reason"`
 		}
 		bodyObject(w, r, &data, []string{"agent_id", "leg", "job_id", "reason"})
-		if !oneOf(data.Leg, "ingress", "upstream") || !oneOf(data.Reason, "ok", "timeout", "connection_refused", "connection_failed", "control_unhealthy", "unexpected_reply") {
+		if !oneOf(data.Leg, "ingress", "upstream", "direct_node") || !oneOf(data.Reason, "ok", "timeout", "connection_refused", "connection_failed", "control_unhealthy", "unexpected_reply") {
 			invalid("result")
 		}
 		return a.withStore(func() any {
@@ -180,7 +189,8 @@ func (s *Store) addBridgeViews(targets []row, pool row, agents []row) {
 		}
 	}
 	now := nowSeconds()
-	ingress := map[string]map[string]row{}
+	type source struct{ targetID, agentID, leg string }
+	observations := map[source]row{}
 	for _, cfg := range s.all(`SELECT b.*,o.last_seen,o.healthy FROM bridge_configs b JOIN targets t ON t.id=b.target_id
  LEFT JOIN bridge_observers o ON o.id=b.agent_id WHERE t.pool_id=?`, pool["id"]) {
 		target := byID[str(cfg["target_id"])]
@@ -188,7 +198,7 @@ func (s *Store) addBridgeViews(targets []row, pool row, agents []row) {
 			continue
 		}
 		online := cfg["last_seen"] != nil && now-num(cfg["last_seen"]) <= controlFreshSeconds
-		target["bridge"] = row{"agent_id": cfg["agent_id"], "server_ip": cfg["server_ip"], "server_port": cfg["server_port"], "ingress_port": cfg["ingress_port"], "transport": cfg["transport"], "observer_online": online, "observer_healthy": online && truth(cfg["healthy"]), "ingress": []row{}, "upstream": nil}
+		target["bridge"] = row{"agent_id": cfg["agent_id"], "server_ip": cfg["server_ip"], "server_port": cfg["server_port"], "ingress_port": cfg["ingress_port"], "transport": cfg["transport"], "observer_online": online, "observer_healthy": online && truth(cfg["healthy"]), "ingress": []row{}, "direct_node": []row{}, "upstream": nil}
 	}
 	for _, probe := range s.all(`SELECT d.* FROM bridge_probes d JOIN targets t ON t.id=d.target_id WHERE t.pool_id=? ORDER BY d.agent_id`, pool["id"]) {
 		target := byID[str(probe["target_id"])]
@@ -205,11 +215,7 @@ func (s *Store) addBridgeViews(targets []row, pool row, agents []row) {
 			item["fresh"] = truth(item["fresh"]) && truth(bridge["observer_healthy"])
 			bridge["upstream"] = item
 		} else {
-			id := str(probe["target_id"])
-			if ingress[id] == nil {
-				ingress[id] = map[string]row{}
-			}
-			ingress[id][str(probe["agent_id"])] = item
+			observations[source{str(probe["target_id"]), str(probe["agent_id"]), str(probe["leg"])}] = item
 		}
 	}
 	for _, target := range targets {
@@ -222,19 +228,25 @@ func (s *Store) addBridgeViews(targets []row, pool row, agents []row) {
 				continue
 			}
 			id := str(agent["id"])
-			item := ingress[str(target["id"])][id]
-			if item == nil {
-				item = row{"agent_id": id, "outcome": nil, "reason": nil, "checked_at": nil, "fresh": false}
+			for _, leg := range []string{"ingress", "direct_node"} {
+				item := observations[source{str(target["id"]), id, leg}]
+				if item == nil {
+					item = row{"agent_id": id, "outcome": nil, "reason": nil, "checked_at": nil, "fresh": false}
+				}
+				minVersion := 9
+				if leg == "direct_node" {
+					minVersion = 10
+				}
+				switch {
+				case now-num(agent["last_seen"]) > controlFreshSeconds:
+					item["fresh"], item["reason"] = false, "offline"
+				case !agentVersionAtLeast(str(agent["version"]), minVersion):
+					item["fresh"], item["reason"] = false, "agent_update_required"
+				case !directReady(agent):
+					item["fresh"], item["reason"] = false, "control_unhealthy"
+				}
+				bridge[leg] = append(bridge[leg].([]row), item)
 			}
-			switch {
-			case now-num(agent["last_seen"]) > controlFreshSeconds:
-				item["fresh"], item["reason"] = false, "offline"
-			case !agentVersionAtLeast(str(agent["version"]), 9):
-				item["fresh"], item["reason"] = false, "agent_update_required"
-			case !directReady(agent):
-				item["fresh"], item["reason"] = false, "control_unhealthy"
-			}
-			bridge["ingress"] = append(bridge["ingress"].([]row), item)
 		}
 	}
 }
