@@ -174,6 +174,7 @@ func TestCloudflareStatusErrorsNameTheFailureClass(t *testing.T) {
 	}{
 		{403, row{"success": false, "errors": []any{row{"code": 10000, "message": "secret detail"}}}, "API token (HTTP 403, code 10000)"},
 		{401, "not json", "API token (HTTP 401)"},
+		{400, row{"success": false, "errors": []any{row{"code": 6003, "message": "Invalid request headers"}}}, "API token (HTTP 400, code 6003)"},
 		{429, row{}, "rate limit"},
 		{503, row{}, "temporarily unavailable (HTTP 503)"},
 		{400, row{"errors": []any{row{"code": 81057}}}, "rejected the request (HTTP 400, code 81057)"},

@@ -75,19 +75,23 @@ func (c *Cloudflare) request(method, path string, params url.Values, payload any
 	return out, nil
 }
 
+var cloudflareTokenCodes = map[int]bool{6003: true, 6111: true, 9106: true, 9109: true, 10000: true}
+
 // cloudflareStatusError names the failure class without echoing provider
 // messages, which may include submitted values.
 func cloudflareStatusError(status int, body row) *IntegrationError {
-	code := ""
+	code, number := "", 0
 	if errs, ok := body["errors"].([]any); ok && len(errs) > 0 {
 		if first, ok := errs[0].(map[string]any); ok {
 			if n, ok := first["code"].(float64); ok && n == float64(int(n)) {
-				code = ", code " + strconv.Itoa(int(n))
+				number = int(n)
+				code = ", code " + strconv.Itoa(number)
 			}
 		}
 	}
 	switch {
-	case status == http.StatusUnauthorized || status == http.StatusForbidden:
+	// Cloudflare answers a malformed or unknown token with 400 and one of these codes.
+	case status == http.StatusUnauthorized || status == http.StatusForbidden || status == http.StatusBadRequest && cloudflareTokenCodes[number]:
 		return integration("Cloudflare rejected the API token (HTTP " + strconv.Itoa(status) + code + "); verify Zone:Read and DNS:Edit permissions for this zone")
 	case status == http.StatusTooManyRequests:
 		return integration("Cloudflare rate limit reached (HTTP 429); the operation will be retried")
