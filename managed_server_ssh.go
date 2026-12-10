@@ -75,7 +75,7 @@ func registerManagedServerSSH(ctx context.Context, store *Store, address managed
 	}
 	base := []string{"-T", "-p", strconv.Itoa(address.port), "-l", username, "-o", "ConnectTimeout=8", "-o", "ClearAllForwardings=yes"}
 	knownHosts := filepath.Join(work, "known_hosts")
-	passwordArgs := append(pinnedSSHOptions(knownHosts, managedServerHostAlias, 1, "no"), base...)
+	passwordArgs := append(pinnedSSHOptions(knownHosts, managedServerHostAlias, 1, "no", ""), base...)
 	passwordArgs = append(passwordArgs, "-o", "NumberOfPasswordPrompts=1", "-o", "PreferredAuthentications=password,keyboard-interactive",
 		"-o", "PubkeyAuthentication=no", "--", address.host, "sh -c '"+strings.ReplaceAll(installManagedServerKey, "'", "'\"'\"'")+"'")
 	install := ansibleCommand(ctx, "ssh", passwordArgs...)
@@ -86,7 +86,7 @@ func registerManagedServerSSH(ctx context.Context, store *Store, address managed
 	if err != nil {
 		return errors.New("не удалось установить SSH-ключ. Проверьте данные для входа и отпечаток SSH-хоста")
 	}
-	keyArgs := append(pinnedSSHOptions(knownHosts, managedServerHostAlias, 1, "yes"), base...)
+	keyArgs := append(pinnedSSHOptions(knownHosts, managedServerHostAlias, 1, "yes", ""), base...)
 	keyArgs = append(keyArgs, "-i", identity.sshKey, "-o", "PreferredAuthentications=publickey", "--", address.host, "true")
 	verify := ansibleCommand(ctx, "ssh", keyArgs...)
 	verify.Env = []string{"PATH=" + os.Getenv("PATH"), "LC_ALL=C"}

@@ -40,8 +40,10 @@ func TestManagedServerPlaybookRunWithTemplate(t *testing.T) {
 	write("ansible/playbooks/broken.yml", "hosts: nodes\n")
 	write("ansible/playbooks/notes.txt", "- hosts: nodes\n")
 	write("identity", "private-ssh-key-for-test")
+	write("ssh", "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"${0%/*}/ssh-args\"\n")
 	write("ansible-playbook", `#!/bin/sh
 set -eu
+: > "$PWD/cm-0123abcd"
 printf '%s\n' "$@" > "${0%/*}/run-args"
 cp "$PWD/inventory.yml" "${0%/*}/run-inventory.json"
 ls "$PWD/group_vars" > "${0%/*}/run-group-vars"
@@ -194,6 +196,16 @@ test ! -e "$PWD/vars.json"
 		t.Fatalf("inventory: %s, %v", raw, err)
 	}
 	host := inventory.All.Children["nodes"].Hosts[managedServerHostAlias]
+	sshArgs := str(host["ansible_ssh_args"])
+	if !strings.HasPrefix(sshArgs, "-o ControlMaster=auto -o ControlPath=/tmp/dns-guard-ansible-") ||
+		!strings.Contains(sshArgs, "/cm-%C -o ControlPersist=60s ") || strings.Contains(sshArgs, "ControlPath=none") {
+		t.Fatalf("Ansible SSH options do not share one connection per run: %s", sshArgs)
+	}
+	closed, err := os.ReadFile(filepath.Join(dir, "ssh-args"))
+	if err != nil || !strings.Contains(string(closed), "-o\nControlPath=/tmp/dns-guard-ansible-") ||
+		!strings.Contains(string(closed), "/cm-0123abcd\n-O\nexit\n"+managedServerHostAlias+"\n") {
+		t.Fatalf("the run did not stop its SSH master connection: %q, %v", closed, err)
+	}
 	for name, value := range map[string]any{
 		"nginx_node_domain": "fi.example.com", "stack_node_secret_key": secret, "nodes_warp_native": true, "extra": float64(1),
 		"ansible_host": "203.0.113.7", "ansible_port": float64(2200), "ansible_user": "root", "node_initial_ssh_port": float64(2200),
