@@ -19,9 +19,10 @@ RUN --mount=type=cache,id=guard-backend-go-build,target=/root/.cache/go-build \
 FROM --platform=$BUILDPLATFORM alpine:3.24 AS ansible
 ARG ANSIBLE_REVISION=b0da191de3c5227fff4b4df43702fca38ad7771b
 RUN apk add --no-cache ansible-core ca-certificates git
+COPY docker/public_group_vars.py /usr/local/lib/dns-guard/public_group_vars.py
 WORKDIR /opt/dns-guard/ansible
-# Export the Ansible roles and shared assets, and replace the upstream Grafana tokens
-# before this build step writes a layer.
+# Export the Ansible roles, playbooks and shared assets. Group variables with plain-text
+# secrets and the upstream Grafana tokens are removed before this build step writes a layer.
 RUN --mount=type=secret,id=ansible_repo_token,required=true set -eu; \
     source_dir=$(mktemp -d); \
     trap 'rm -rf "$source_dir"' EXIT; \
@@ -30,12 +31,13 @@ RUN --mount=type=secret,id=ansible_repo_token,required=true set -eu; \
         -c 'credential.helper=!f() { if [ "$1" = get ]; then printf "username=x-access-token\npassword=%s\n" "$(cat /run/secrets/ansible_repo_token)"; fi; }; f' \
         fetch -q --depth=1 https://github.com/mitetenov/ansible.git "$ANSIBLE_REVISION"; \
     set -- roles; \
-    for asset in requirements.yml files inventory/group_vars/all inventory/group_vars/all.yml inventory/group_vars/all.yaml; do \
+    for asset in requirements.yml files playbooks inventory/group_vars; do \
         if git -C "$source_dir" cat-file -e "FETCH_HEAD:$asset" 2>/dev/null; then set -- "$@" "$asset"; fi; \
     done; \
     git -C "$source_dir" archive -o "$source_dir/ansible-assets.tar" FETCH_HEAD "$@"; \
     tar -xf "$source_dir/ansible-assets.tar"; \
     find . -type f \( -name '.env' -o \( -name '.env.*' ! -name '.env.example' \) -o -name '*.pem' -o -name '*.key' \) -delete; \
+    python3 -I /usr/local/lib/dns-guard/public_group_vars.py inventory/group_vars; \
     alloy=roles/common/templates/alloy/config.alloy.j2; \
     if [ -f "$alloy" ]; then \
         test "$(grep -Ec '^[[:space:]]*password[[:space:]]*=' "$alloy")" -eq 2; \
@@ -61,6 +63,10 @@ RUN set -eu; \
         printf '%s\n' "$role" | grep -Eq '^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$' || continue; \
         printf '%s\n' '- hosts: managed' '  roles:' "    - $role" > /tmp/role.yml; \
         ansible-playbook -i /tmp/role-inventory --syntax-check /tmp/role.yml; \
+    done; \
+    for playbook in playbooks/*.yml playbooks/*.yaml; do \
+        [ -f "$playbook" ] || continue; \
+        ansible-playbook -i /tmp/role-inventory --syntax-check "$playbook"; \
     done; \
     rm -f /tmp/role-inventory /tmp/role.yml
 

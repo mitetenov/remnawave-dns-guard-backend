@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 )
@@ -74,24 +76,63 @@ func (m *managedServerRuns) close() {
 	m.done.Wait()
 }
 
-func (m *managedServerRuns) start(id, role, variables string) any {
+// managedServerRunRequest selects either a single role or a repository playbook.
+type managedServerRunRequest struct {
+	Role       string `json:"role"`
+	Playbook   string `json:"playbook"`
+	Group      string `json:"group"`
+	TemplateID string `json:"template_id"`
+	Variables  string `json:"variables"`
+}
+
+type managedServerRun struct {
+	role, playbook, group string
+	vars                  row
+}
+
+func (m *managedServerRuns) start(id string, request managedServerRunRequest) any {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.ctx.Err() != nil || !ansibleSupported {
 		fail(http.StatusServiceUnavailable, "запуск Ansible недоступен")
 	}
+	if (request.Role == "") == (request.Playbook == "") {
+		fail(http.StatusUnprocessableEntity, "выберите роль или плейбук Ansible")
+	}
 	if _, err := exec.LookPath("ansible-playbook"); err != nil {
 		fail(http.StatusServiceUnavailable, "ansible-playbook недоступен в backend")
 	}
 	runner := newManagedServerAnsible(m.a.s)
-	roles, err := managedServerRoles(runner.repoDir)
-	if err != nil {
-		fail(http.StatusServiceUnavailable, err.Error())
+	plan := managedServerRun{role: request.Role, playbook: request.Playbook, group: request.Group}
+	if plan.role != "" {
+		roles, err := managedServerRoles(runner.repoDir)
+		if err != nil {
+			fail(http.StatusServiceUnavailable, err.Error())
+		}
+		if !slices.Contains(roles, plan.role) {
+			invalid("role")
+		}
+		if plan.group != "" {
+			invalid("group")
+		}
+	} else {
+		playbooks, err := managedServerPlaybooks(runner.repoDir)
+		if err != nil {
+			fail(http.StatusServiceUnavailable, err.Error())
+		}
+		index := slices.IndexFunc(playbooks, func(p managedPlaybook) bool { return p.Name == plan.playbook })
+		if index < 0 {
+			invalid("playbook")
+		}
+		groups := playbooks[index].Groups
+		if plan.group == "" && len(groups) == 1 {
+			plan.group = groups[0]
+		}
+		if (plan.group == "") != (len(groups) == 0) || plan.group != "" && !slices.Contains(groups, plan.group) {
+			fail(http.StatusUnprocessableEntity, "выберите группу inventory, для которой предназначен плейбук")
+		}
 	}
-	if !slices.Contains(roles, role) {
-		invalid("role")
-	}
-	vars, err := parseManagedAnsibleVars(runner.repoDir, variables)
+	vars, err := parseManagedAnsibleVars(runner.repoDir, request.Variables)
 	if err != nil {
 		fail(http.StatusUnprocessableEntity, err.Error())
 	}
@@ -106,16 +147,34 @@ func (m *managedServerRuns) start(id, role, variables string) any {
 			fail(http.StatusNotFound, "сервер не найден")
 		}
 		if str(server["run_status"]) == "running" {
-			fail(http.StatusConflict, "на этом сервере уже выполняется роль Ansible")
+			fail(http.StatusConflict, "на этом сервере уже выполняется Ansible")
 		}
-		m.a.s.exec(`UPDATE managed_servers SET role=?,run_status='running',run_error=NULL,run_started_at=?,run_finished_at=NULL WHERE id=?`, role, iso(time.Now()), id)
+		var templateName any
+		plan.vars = row{}
+		if request.TemplateID != "" {
+			template := m.a.s.ansibleTemplate(request.TemplateID)
+			if template == nil {
+				fail(http.StatusNotFound, "шаблон переменных не найден")
+			}
+			templateVars, err := parseManagedAnsibleVars(runner.repoDir, str(template["variables"]))
+			if err != nil {
+				fail(http.StatusUnprocessableEntity, "шаблон «"+str(template["name"])+"»: "+err.Error())
+			}
+			maps.Copy(plan.vars, templateVars)
+			templateName = template["name"]
+		}
+		// Variables entered for this run override the template.
+		maps.Copy(plan.vars, vars)
+		m.a.s.exec(`UPDATE managed_servers SET role=NULLIF(?,''),playbook=NULLIF(?,''),inventory_group=NULLIF(?,''),template_name=?,
+ run_status='running',run_error=NULL,run_started_at=?,run_finished_at=NULL WHERE id=?`,
+			plan.role, plan.playbook, plan.group, templateName, iso(time.Now()), id)
 		return m.a.s.one("SELECT "+managedServerPublicColumns+" FROM managed_servers WHERE id=?", id)
 	})
 	m.done.Go(func() {
 		ctx, cancel := context.WithTimeout(m.ctx, timeout)
 		defer cancel()
 		status, detail := "complete", ""
-		if err := runManagedServerRole(ctx, runner, server, role, vars); err != nil {
+		if err := runManagedServerAnsible(ctx, runner, server, plan); err != nil {
 			status, detail = "failed", err.Error()
 		}
 		m.a.withStore(func() any {
@@ -126,7 +185,7 @@ func (m *managedServerRuns) start(id, role, variables string) any {
 	return started
 }
 
-func runManagedServerRole(ctx context.Context, runner *ansibleRunner, server row, role string, vars row) error {
+func runManagedServerAnsible(ctx context.Context, runner *ansibleRunner, server row, plan managedServerRun) error {
 	work, err := runner.createAnsibleWorkspace(ctx, managedServerHostAlias+" "+str(server["host_key"])+"\n")
 	if err != nil {
 		return errors.New("не удалось подготовить SSH-ключ Ansible")
@@ -159,12 +218,30 @@ func runManagedServerRole(ctx context.Context, runner *ansibleRunner, server row
 			hostVars[name] = value
 		}
 	}
-	for name, value := range vars {
-		hostVars[name] = value
+	files := map[string]any{}
+	var playbook string
+	if plan.role != "" {
+		// A single role runs with extra vars, so the values beat role and group defaults.
+		maps.Copy(hostVars, plan.vars)
+		files["inventory.yml"] = row{"all": row{"hosts": row{managedServerHostAlias: row{}}}}
+		files["vars.json"] = hostVars
+		files["role.yml"] = []row{{"name": "DNS Guard", "hosts": managedServerHostAlias, "roles": []row{{"role": plan.role}}}}
+		playbook = filepath.Join(work, "role.yml")
+	} else {
+		// A playbook gets the values as inventory host vars, like host_vars/<host>.yml: they override
+		// group_vars, while the playbook's own set_fact calls (such as SSH port switching) still apply.
+		vars := row{"node_initial_ssh_port": num(server["port"])}
+		maps.Copy(vars, plan.vars)
+		maps.Copy(vars, hostVars)
+		host := row{managedServerHostAlias: vars}
+		inventory := row{"hosts": host}
+		if plan.group != "" {
+			inventory = row{"children": row{plan.group: row{"hosts": host}}}
+		}
+		files["inventory.yml"] = row{"all": inventory}
+		playbook = filepath.Join(runner.repoDir, "playbooks", plan.playbook)
 	}
-	inventory := row{"all": row{"hosts": row{managedServerHostAlias: row{}}}}
-	play := row{"name": "DNS Guard", "hosts": managedServerHostAlias, "roles": []row{{"role": role}}}
-	for name, data := range map[string]any{"inventory.yml": inventory, "role.yml": []row{play}, "vars.json": hostVars} {
+	for name, data := range files {
 		contents, err := json.Marshal(data)
 		if err != nil {
 			return errors.New("не удалось подготовить параметры Ansible")
@@ -177,22 +254,29 @@ func runManagedServerRole(ctx context.Context, runner *ansibleRunner, server row
 	if err := os.WriteFile(filepath.Join(work, "ansible.cfg"), []byte(config), 0o600); err != nil {
 		return errors.New("не удалось подготовить конфигурацию Ansible")
 	}
-	cmd := ansibleCommand(ctx, "ansible-playbook", "--inventory", filepath.Join(work, "inventory.yml"), "--limit", managedServerHostAlias,
-		"--extra-vars", "@"+filepath.Join(work, "vars.json"), "--forks", "1", "--", filepath.Join(work, "role.yml"))
+	args := []string{"--inventory", filepath.Join(work, "inventory.yml"), "--limit", managedServerHostAlias, "--forks", "1"}
+	if plan.role != "" {
+		args = append(args, "--extra-vars", "@"+filepath.Join(work, "vars.json"))
+	}
+	cmd := ansibleCommand(ctx, "ansible-playbook", append(args, "--", playbook)...)
 	cmd.Dir = work
 	cmd.Env = append(runner.environment(work), "ANSIBLE_ROLES_PATH="+filepath.Join(runner.repoDir, "roles"),
 		"ANSIBLE_COLLECTIONS_PATH="+filepath.Join(runner.repoDir, "collections"), "ANSIBLE_COLLECTIONS_SCAN_SYS_PATH=False",
 		"ANSIBLE_LOCAL_TEMP="+filepath.Join(work, "ansible-tmp"))
 	if err := cmd.Run(); err != nil {
+		failed, timedOut := "роль Ansible завершилась с ошибкой", "истекло время выполнения роли Ansible"
+		if plan.playbook != "" {
+			failed, timedOut = "плейбук Ansible завершился с ошибкой", "истекло время выполнения плейбука Ansible"
+		}
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return errors.New("истекло время выполнения роли Ansible")
+			return errors.New(timedOut)
 		}
 		if ctx.Err() != nil {
 			return errors.New("запуск Ansible прерван")
 		}
 		var exit *exec.ExitError
 		if errors.As(err, &exit) {
-			return fmt.Errorf("роль Ansible завершилась с ошибкой (код %d)", exit.ExitCode())
+			return fmt.Errorf("%s (код %d)", failed, exit.ExitCode())
 		}
 		return errors.New("не удалось запустить Ansible")
 	}
@@ -204,14 +288,19 @@ func linkManagedServerGroupVars(work, repo string) error {
 	if err := os.Mkdir(target, 0o700); err != nil {
 		return err
 	}
-	for _, name := range []string{"all", "all.yml", "all.yaml"} {
-		source := filepath.Join(repo, "inventory", "group_vars", name)
-		if _, err := os.Stat(source); errors.Is(err, os.ErrNotExist) {
+	entries, err := os.ReadDir(filepath.Join(repo, "inventory", "group_vars"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		group := strings.TrimSuffix(strings.TrimSuffix(strings.TrimSuffix(name, ".yml"), ".yaml"), ".json")
+		if !managedInventoryName.MatchString(group) {
 			continue
-		} else if err != nil {
-			return err
 		}
-		if err := os.Symlink(source, filepath.Join(target, name)); err != nil {
+		if err := os.Symlink(filepath.Join(repo, "inventory", "group_vars", name), filepath.Join(target, name)); err != nil {
 			return err
 		}
 	}
