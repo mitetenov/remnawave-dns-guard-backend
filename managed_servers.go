@@ -61,10 +61,20 @@ func (s *Store) initializeManagedServers() {
  host_key TEXT NOT NULL, created_at TEXT NOT NULL,
  role TEXT, run_status TEXT, run_error TEXT, run_started_at TEXT, run_finished_at TEXT,
  UNIQUE(host, port, username));`)
+	existing := map[string]bool{}
+	for _, column := range s.all("PRAGMA table_info(managed_servers)") {
+		existing[str(column["name"])] = true
+	}
+	for _, name := range []string{"playbook", "inventory_group", "template_name"} {
+		if !existing[name] {
+			s.exec("ALTER TABLE managed_servers ADD COLUMN " + name + " TEXT")
+		}
+	}
+	s.initializeAnsibleTemplates()
 	s.exec(`UPDATE managed_servers SET run_status='failed',run_error='Работа backend прервалась',run_finished_at=? WHERE run_status='running'`, iso(time.Now()))
 }
 
-const managedServerPublicColumns = "id,host,port,username,created_at,role,run_status,run_error,run_started_at,run_finished_at"
+const managedServerPublicColumns = "id,host,port,username,created_at,role,playbook,inventory_group,template_name,run_status,run_error,run_started_at,run_finished_at"
 
 func (a *App) managedServerRoutes() {
 	a.route("GET /api/servers", "ui", func(w http.ResponseWriter, r *http.Request) any {
@@ -80,13 +90,18 @@ func (a *App) managedServerRoutes() {
 		}
 		return roles
 	})
-	a.route("POST /api/servers/{id}/ansible", "ui", func(w http.ResponseWriter, r *http.Request) any {
-		var data struct {
-			Role      string `json:"role"`
-			Variables string `json:"variables"`
+	a.route("GET /api/servers/playbooks", "ui", func(w http.ResponseWriter, r *http.Request) any {
+		w.Header().Set("Cache-Control", "no-store")
+		playbooks, err := managedServerPlaybooks(newManagedServerAnsible(a.s).repoDir)
+		if err != nil {
+			fail(http.StatusServiceUnavailable, err.Error())
 		}
-		bodyObject(w, r, &data, []string{"role"})
-		return a.serverRuns.start(r.PathValue("id"), data.Role, data.Variables)
+		return playbooks
+	})
+	a.route("POST /api/servers/{id}/ansible", "ui", func(w http.ResponseWriter, r *http.Request) any {
+		var data managedServerRunRequest
+		bodyObject(w, r, &data, nil)
+		return a.serverRuns.start(r.PathValue("id"), data)
 	})
 	a.route("POST /api/servers/host-key", "ui", func(w http.ResponseWriter, r *http.Request) any {
 		var data struct {
