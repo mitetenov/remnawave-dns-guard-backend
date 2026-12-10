@@ -191,6 +191,7 @@ func runManagedServerAnsible(ctx context.Context, runner *ansibleRunner, server 
 		return errors.New("не удалось подготовить SSH-ключ Ansible")
 	}
 	defer os.RemoveAll(work)
+	defer closeAnsibleControlMasters(work)
 	if err := linkManagedServerGroupVars(work, runner.repoDir); err != nil {
 		return errors.New("не удалось загрузить общие переменные Ansible")
 	}
@@ -203,7 +204,7 @@ func runManagedServerAnsible(ctx context.Context, runner *ansibleRunner, server 
 	hostVars := row{
 		"ansible_host": str(server["host"]), "ansible_port": num(server["port"]), "ansible_user": username,
 		"ansible_connection": "ssh", "ansible_ssh_private_key_file": filepath.Join(work, "login_key"),
-		"ansible_ssh_args": ansibleSSHArgs(filepath.Join(work, "known_hosts"), managedServerHostAlias, 1) +
+		"ansible_ssh_args": ansibleSSHArgs(filepath.Join(work, "known_hosts"), managedServerHostAlias, 1, filepath.Join(work, ansibleControlSocketPrefix+"%C")) +
 			" -o PreferredAuthentications=publickey -o ConnectTimeout=8",
 		"ansible_become": username != "root", "ansible_become_method": "sudo", "ansible_become_user": "root",
 		"ansible_become_flags": "-H -n", "ansible_become_password": "",

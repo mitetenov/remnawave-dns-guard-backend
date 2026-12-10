@@ -42,19 +42,42 @@ func (a *ansibleRunner) createAnsibleWorkspace(ctx context.Context, knownHosts s
 	return work, nil
 }
 
-func ansibleSSHArgs(hostKeys, id string, connectionAttempts int) string {
-	return strings.Join(pinnedSSHOptions(hostKeys, id, connectionAttempts, "yes"), " ")
+// ansibleSSHArgs keeps one multiplexed SSH connection per run in the private workspace.
+// Playbooks that move sshd to another port (common's Port drop-in and reload) need the open
+// master connection to survive the reload until they reconnect on the new port, as with
+// Ansible's default ControlPersist.
+func ansibleSSHArgs(hostKeys, id string, connectionAttempts int, controlPath string) string {
+	return strings.Join(pinnedSSHOptions(hostKeys, id, connectionAttempts, "yes", controlPath), " ")
 }
 
-func pinnedSSHOptions(hostKeys, id string, connectionAttempts int, batchMode string) []string {
-	return []string{
-		"-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ControlPersist=no",
-		"-F", "/dev/null", "-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile=" + hostKeys,
-		"-o", "HostKeyAlias=" + id, "-o", "GlobalKnownHostsFile=/dev/null", "-o", "VerifyHostKeyDNS=no",
-		"-o", "CheckHostIP=no", "-o", "UpdateHostKeys=no", "-o", "BatchMode=" + batchMode, "-o", "IdentitiesOnly=yes",
+// pinnedSSHOptions disables connection sharing unless controlPath names a master socket.
+func pinnedSSHOptions(hostKeys, id string, connectionAttempts int, batchMode, controlPath string) []string {
+	control := []string{"-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ControlPersist=no"}
+	if controlPath != "" {
+		control = []string{"-o", "ControlMaster=auto", "-o", "ControlPath=" + controlPath, "-o", "ControlPersist=60s"}
+	}
+	return append(control,
+		"-F", "/dev/null", "-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile="+hostKeys,
+		"-o", "HostKeyAlias="+id, "-o", "GlobalKnownHostsFile=/dev/null", "-o", "VerifyHostKeyDNS=no",
+		"-o", "CheckHostIP=no", "-o", "UpdateHostKeys=no", "-o", "BatchMode="+batchMode, "-o", "IdentitiesOnly=yes",
 		"-o", "IdentityAgent=none", "-o", "ForwardAgent=no", "-o", fmt.Sprintf("ConnectionAttempts=%d", connectionAttempts), "-o", "ProxyCommand=none",
+	)
+}
+
+// closeAnsibleControlMasters stops the SSH master connections a run left in its workspace.
+func closeAnsibleControlMasters(work string) {
+	sockets, _ := filepath.Glob(filepath.Join(work, ansibleControlSocketPrefix+"*"))
+	for _, socket := range sockets {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		cmd := ansibleCommand(ctx, "ssh", "-F", "/dev/null", "-o", "ControlPath="+socket, "-O", "exit", managedServerHostAlias)
+		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + work}
+		_ = cmd.Run()
+		cancel()
 	}
 }
+
+// ansibleControlSocketPrefix names master sockets; %C keeps the path short for Unix sockets.
+const ansibleControlSocketPrefix = "cm-"
 
 func (a *ansibleRunner) environment(work string) []string {
 	env := []string{
