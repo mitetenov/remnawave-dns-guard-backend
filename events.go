@@ -17,6 +17,9 @@ type eventCursor struct {
 func (s *Store) initializeEventIndexes() {
 	s.exec("CREATE INDEX IF NOT EXISTS events_by_time_and_id ON events(created_at, id)")
 	s.exec("CREATE INDEX IF NOT EXISTS events_by_target_and_time ON events(target_id, created_at, id)")
+	s.exec("CREATE INDEX IF NOT EXISTS events_by_pool_and_time ON events(pool_id, created_at, id)")
+	// The reconciler looks for pending DNS work every second.
+	s.exec("CREATE INDEX IF NOT EXISTS targets_pending_dns ON targets(dns_next_retry) WHERE dns_action IS NOT NULL")
 	s.exec("DROP INDEX IF EXISTS events_by_time")
 }
 
@@ -57,6 +60,25 @@ func (a *App) eventsRoute(_ http.ResponseWriter, r *http.Request) any {
 			args = append(args, values[0])
 		}
 	}
+	if values, ok := params["q"]; ok && values[0] != "" {
+		if !textLength(values[0], 1, 200) {
+			invalid("q")
+		}
+		// LIKE is case-insensitive for ASCII only; event messages are ASCII.
+		pattern := strings.NewReplacer(`\`, `\\`, "%", `\%`, "_", `\_`).Replace(values[0])
+		conditions = append(conditions, `message LIKE ? ESCAPE '\'`)
+		args = append(args, "%"+pattern+"%")
+	}
+	for _, bound := range []struct{ key, op string }{{"since", ">="}, {"until", "<"}} {
+		if values, ok := params[bound.key]; ok && values[0] != "" {
+			moment, err := time.Parse(time.RFC3339Nano, values[0])
+			if err != nil {
+				invalid(bound.key)
+			}
+			conditions = append(conditions, "created_at"+bound.op+"?")
+			args = append(args, iso(moment))
+		}
+	}
 	if params.Has("cursor") {
 		if !paginated {
 			invalid("cursor")
@@ -75,7 +97,7 @@ func (a *App) eventsRoute(_ http.ResponseWriter, r *http.Request) any {
 		queryLimit++
 	}
 	args = append(args, queryLimit)
-	events := a.withStore(func() any { return a.s.all(query, args...) }).([]row)
+	events := a.s.read(query, args...)
 	if !paginated {
 		return events
 	}

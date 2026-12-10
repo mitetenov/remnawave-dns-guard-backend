@@ -50,18 +50,26 @@ func nowSeconds() float64             { return float64(time.Now().UnixNano()) / 
 func fromSeconds(t float64) time.Time { return time.Unix(0, int64(t*1e9)) }
 
 type Store struct {
-	mu     sync.Mutex
-	db     *sql.DB
+	mu sync.Mutex
+	db *sql.DB
+	// reader serves self-contained reads without mu. It is nil for in-memory
+	// databases, where a second connection would open a different database.
+	reader *sql.DB
 	cipher fernet
 }
 
+// Connection PRAGMAs belong in the DSN: database/sql may replace a pooled
+// connection, and settings executed once would silently disappear.
+const connectionPragmas = "_pragma=busy_timeout(10000)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)"
+
 func openStore(c Config) (*Store, error) {
-	if c.DatabasePath != ":memory:" {
+	memory := c.DatabasePath == ":memory:"
+	if !memory {
 		if e := os.MkdirAll(filepath.Dir(c.DatabasePath), 0700); e != nil {
 			return nil, e
 		}
 	}
-	db, e := sql.Open("sqlite", c.DatabasePath)
+	db, e := sql.Open("sqlite", c.DatabasePath+"?"+connectionPragmas)
 	if e != nil {
 		return nil, e
 	}
@@ -72,7 +80,35 @@ func openStore(c Config) (*Store, error) {
 		db.Close()
 		return nil, e
 	}
+	if !memory {
+		// WAL lets these connections read committed data while the writer works.
+		reader, e := sql.Open("sqlite", c.DatabasePath+"?"+connectionPragmas+"&_pragma=query_only(1)")
+		if e != nil {
+			db.Close()
+			return nil, e
+		}
+		reader.SetMaxOpenConns(4)
+		reader.SetMaxIdleConns(4)
+		s.reader = reader
+	}
 	return s, nil
+}
+
+func (s *Store) close() error {
+	if s.reader != nil {
+		_ = s.reader.Close()
+	}
+	return s.db.Close()
+}
+
+// read runs a query that needs no consistency with an in-progress write.
+func (s *Store) read(q string, args ...any) []row {
+	if s.reader == nil {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.all(q, args...)
+	}
+	return queryRows(s.reader, q, args...)
 }
 func (s *Store) exec(q string, args ...any) sql.Result {
 	r, e := s.db.Exec(q, args...)
@@ -81,8 +117,10 @@ func (s *Store) exec(q string, args ...any) sql.Result {
 	}
 	return r
 }
-func (s *Store) all(q string, args ...any) []row {
-	rows, e := s.db.Query(q, args...)
+func (s *Store) all(q string, args ...any) []row { return queryRows(s.db, q, args...) }
+
+func queryRows(db *sql.DB, q string, args ...any) []row {
+	rows, e := db.Query(q, args...)
 	if e != nil {
 		panic(e)
 	}
@@ -172,8 +210,18 @@ func (s *Store) profile(p row) Profile {
 }
 func (s *Store) event(level, kind, message string, poolID, targetID any) {
 	s.exec("INSERT INTO events VALUES (?,?,?,?,?,?,?)", uid(), iso(time.Now()), level, kind, message, poolID, targetID)
-	s.exec("DELETE FROM events WHERE created_at < ?", iso(time.Now().Add(-30*24*time.Hour)))
-	s.exec("DELETE FROM events WHERE id IN (SELECT id FROM events ORDER BY created_at DESC,id DESC LIMIT -1 OFFSET 100000)")
+}
+
+const eventRetention = 30 * 24 * time.Hour
+const eventLimit = 100000
+const eventPruneSeconds = 600
+
+// pruneEvents enforces journal retention. It runs periodically rather than on
+// every insert: the row cap walks the time index and is too costly per event.
+// Caller holds mu.
+func (s *Store) pruneEvents() {
+	s.exec("DELETE FROM events WHERE created_at < ?", iso(time.Now().Add(-eventRetention)))
+	s.exec("DELETE FROM events WHERE id IN (SELECT id FROM events ORDER BY created_at DESC,id DESC LIMIT -1 OFFSET ?)", eventLimit)
 }
 func (s *Store) initialize(c Config) (err error) {
 	defer func() {
@@ -182,8 +230,6 @@ func (s *Store) initialize(c Config) (err error) {
 		}
 	}()
 	s.exec("PRAGMA journal_mode=WAL")
-	s.exec("PRAGMA foreign_keys=ON")
-	s.exec("PRAGMA busy_timeout=10000")
 	s.exec(`CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, username TEXT, expires REAL);
  CREATE TABLE IF NOT EXISTS pools (id TEXT PRIMARY KEY, name TEXT, hostname TEXT UNIQUE, zone_id TEXT, ttl INTEGER, interval_seconds INTEGER, failure_threshold INTEGER, recovery_threshold INTEGER, automation_enabled INTEGER, profile TEXT, revision INTEGER DEFAULT 0, created_at TEXT);

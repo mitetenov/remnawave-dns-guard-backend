@@ -54,16 +54,17 @@ func (c *Cloudflare) request(method, path string, params url.Values, payload any
 	}
 	response, e := c.client.Do(req)
 	if e != nil {
-		return nil, integration("Cloudflare API unavailable or request rejected")
+		return nil, integration("Cloudflare API unavailable: connection failed or timed out")
 	}
 	defer response.Body.Close()
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return nil, integration("Cloudflare API unavailable or request rejected")
-	}
 	var out row
 	dec := json.NewDecoder(io.LimitReader(response.Body, 4<<20))
-	if e = dec.Decode(&out); e != nil {
-		return nil, integration("Cloudflare API unavailable or request rejected")
+	decodeErr := dec.Decode(&out)
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return nil, cloudflareStatusError(response.StatusCode, out)
+	}
+	if decodeErr != nil {
+		return nil, integration("Cloudflare returned an invalid response")
 	}
 	if out == nil || out["success"] != true {
 		return nil, integration("Cloudflare rejected the operation; verify token permissions and zone")
@@ -73,6 +74,34 @@ func (c *Cloudflare) request(method, path string, params url.Values, payload any
 	}
 	return out, nil
 }
+
+var cloudflareTokenCodes = map[int]bool{6003: true, 6111: true, 9106: true, 9109: true, 10000: true}
+
+// cloudflareStatusError names the failure class without echoing provider
+// messages, which may include submitted values.
+func cloudflareStatusError(status int, body row) *IntegrationError {
+	code, number := "", 0
+	if errs, ok := body["errors"].([]any); ok && len(errs) > 0 {
+		if first, ok := errs[0].(map[string]any); ok {
+			if n, ok := first["code"].(float64); ok && n == float64(int(n)) {
+				number = int(n)
+				code = ", code " + strconv.Itoa(number)
+			}
+		}
+	}
+	switch {
+	// Cloudflare answers a malformed or unknown token with 400 and one of these codes.
+	case status == http.StatusUnauthorized || status == http.StatusForbidden || status == http.StatusBadRequest && cloudflareTokenCodes[number]:
+		return integration("Cloudflare rejected the API token (HTTP " + strconv.Itoa(status) + code + "); verify Zone:Read and DNS:Edit permissions for this zone")
+	case status == http.StatusTooManyRequests:
+		return integration("Cloudflare rate limit reached (HTTP 429); the operation will be retried")
+	case status >= 500:
+		return integration("Cloudflare API temporarily unavailable (HTTP " + strconv.Itoa(status) + ")")
+	default:
+		return integration("Cloudflare rejected the request (HTTP " + strconv.Itoa(status) + code + ")")
+	}
+}
+
 func (c *Cloudflare) pages(path string, params url.Values) ([]row, error) {
 	out := []row{}
 	pageSize := "100"

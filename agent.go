@@ -90,7 +90,7 @@ func (a *App) agentRoutes() {
 	a.route("POST /api/agent/results", "agent", func(w http.ResponseWriter, r *http.Request) any {
 		data := Results{}
 		fields := bodyObject(w, r, &data, []string{"agent_id", "results"})
-		if !textLength(data.AgentID, 1, 100) {
+		if !textLength(data.AgentID, 1, 100) || !agentPattern.MatchString(data.AgentID) {
 			invalid("agent_id")
 		}
 		if len(data.Results) > 4 {
