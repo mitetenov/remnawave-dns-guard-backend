@@ -20,6 +20,7 @@ type Reconciler struct {
 	wake, stop, done chan struct{}
 	once             sync.Once
 	started          bool
+	prunedAt         float64
 }
 
 func newReconciler(s *Store, provider func() (*Cloudflare, error)) *Reconciler {
@@ -61,8 +62,8 @@ func (r *Reconciler) signal() {
 }
 func (r *Reconciler) safeCycle() {
 	defer func() {
-		if recover() != nil {
-			log.Print("DNS reconciliation cycle failed")
+		if p := recover(); p != nil {
+			log.Printf("DNS reconciliation cycle failed: %s", describeFailure(p))
 		}
 	}()
 	r.runOnce()
@@ -403,6 +404,10 @@ func (r *Reconciler) runOnce() {
 	func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
+		if now := nowSeconds(); now-r.prunedAt >= eventPruneSeconds {
+			r.prunedAt = now
+			s.pruneEvents()
+		}
 		pending = s.all("SELECT id FROM targets WHERE dns_action IS NOT NULL AND dns_next_retry<=?", nowSeconds())
 	}()
 	for _, t := range pending {

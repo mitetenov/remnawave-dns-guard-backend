@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
+	"net/url"
 	"reflect"
 	"sort"
 	"strconv"
@@ -50,7 +52,7 @@ type App struct {
 	client              *http.Client
 	subscriptionClient  *http.Client
 	mux                 *http.ServeMux
-	loginFailures       []float64
+	loginFailures       map[string][]float64
 	serverRegistrations sync.Map
 	closeOnce           sync.Once
 	closeErr            error
@@ -64,7 +66,7 @@ func New(c Config, options Options) (*App, error) {
 	if e != nil {
 		return nil, e
 	}
-	a := &App{config: c, s: s, client: providerClient(options.Client), mux: http.NewServeMux(), loginFailures: []float64{}}
+	a := &App{config: c, s: s, client: providerClient(options.Client), mux: http.NewServeMux(), loginFailures: map[string][]float64{}}
 	a.subscriptionClient = newSubscriptionClient()
 	a.reconciler = newReconciler(s, a.dnsProvider)
 	a.reconciler.remnawave = a.remnawaveProvider
@@ -107,7 +109,7 @@ func (a *App) Close() error {
 		a.reconciler.close()
 		a.client.CloseIdleConnections()
 		a.subscriptionClient.CloseIdleConnections()
-		a.closeErr = a.s.db.Close()
+		a.closeErr = a.s.close()
 	})
 	return a.closeErr
 }
@@ -144,7 +146,7 @@ func (a *App) route(pattern, auth string, fn func(http.ResponseWriter, *http.Req
 					}
 				}
 				if status == 500 {
-					log.Print("API request failed")
+					log.Printf("API request failed: %s: %s", pattern, describeFailure(p))
 				}
 				writeJSON(w, status, row{"detail": detail})
 			}
@@ -163,6 +165,62 @@ func (a *App) route(pattern, auth string, fn func(http.ResponseWriter, *http.Req
 		writeJSON(w, 200, value)
 	})
 }
+
+const loginAttempts = 10
+const loginClients = 10000
+
+// loginClient identifies the browser for login throttling. The bundled nginx
+// replaces X-Real-IP with the connecting address, and the backend publishes no
+// host port, so clients cannot choose this value.
+func loginClient(r *http.Request) string {
+	if ip := strings.TrimSpace(r.Header.Get("X-Real-IP")); ip != "" {
+		return ip
+	}
+	if host, _, e := net.SplitHostPort(r.RemoteAddr); e == nil {
+		return host
+	}
+	return r.RemoteAddr
+}
+
+// Caller holds the store mutex.
+func (a *App) pruneLoginFailures(now float64) {
+	for client, failures := range a.loginFailures {
+		for len(failures) > 0 && failures[0] <= now-60 {
+			failures = failures[1:]
+		}
+		if len(failures) == 0 {
+			delete(a.loginFailures, client)
+		} else {
+			a.loginFailures[client] = failures
+		}
+	}
+	// Bound memory during a distributed attack; evicting only resets a counter.
+	for client := range a.loginFailures {
+		if len(a.loginFailures) < loginClients {
+			break
+		}
+		delete(a.loginFailures, client)
+	}
+}
+
+// describeFailure explains a recovered panic for logs without request URLs,
+// which can carry provider tokens (for example Telegram bot URLs).
+func describeFailure(p any) string {
+	e, ok := p.(error)
+	if !ok {
+		return fmt.Sprintf("%T", p)
+	}
+	var urlErr *url.Error
+	if errors.As(e, &urlErr) {
+		return fmt.Sprintf("%s request: %v", urlErr.Op, urlErr.Err)
+	}
+	message := e.Error()
+	if len(message) > 500 {
+		message = message[:500]
+	}
+	return fmt.Sprintf("%T: %s", e, message)
+}
+
 func (a *App) origin(r *http.Request) {
 	v := r.Header.Get("Origin")
 	if v != "" && v != a.config.PublicOrigin || v == "" && r.Header.Get("X-Requested-With") != "DNSGuard" {
@@ -177,13 +235,11 @@ func (a *App) auth(r *http.Request) string {
 	if c, e := r.Cookie("dns_guard_session"); e == nil {
 		token = c.Value
 	}
-	a.s.mu.Lock()
-	defer a.s.mu.Unlock()
-	session := a.s.one("SELECT * FROM sessions WHERE token=? AND expires>?", digest(token), nowSeconds())
-	if session == nil {
+	sessions := a.s.read("SELECT username FROM sessions WHERE token=? AND expires>?", digest(token), nowSeconds())
+	if len(sessions) == 0 {
 		fail(401, "Authentication required")
 	}
-	return str(session["username"])
+	return str(sessions[0]["username"])
 }
 func bodyObject(w http.ResponseWriter, r *http.Request, value any, required []string, nullable ...string) map[string]json.RawMessage {
 	raw, e := io.ReadAll(http.MaxBytesReader(w, r.Body, 128<<10))
@@ -396,16 +452,15 @@ func (a *App) routes() {
 			invalid("password")
 		}
 		return a.withStore(func() any {
-			now := nowSeconds()
-			for len(a.loginFailures) > 0 && a.loginFailures[0] <= now-60 {
-				a.loginFailures = a.loginFailures[1:]
-			}
-			if len(a.loginFailures) >= 10 {
-				retry := max(1, int(61-(now-a.loginFailures[0])))
+			now, client := nowSeconds(), loginClient(r)
+			a.pruneLoginFailures(now)
+			failures := a.loginFailures[client]
+			if len(failures) >= loginAttempts {
+				retry := max(1, int(61-(now-failures[0])))
 				panic(&apiError{429, "Too many login attempts; retry later", http.Header{"Retry-After": {strconv.Itoa(retry)}}})
 			}
 			if !constantEqual(data.Username, a.config.Username) || !constantEqual(data.Password, a.config.Password) {
-				a.loginFailures = append(a.loginFailures, now)
+				a.loginFailures[client] = append(failures, now)
 				fail(401, "Invalid credentials")
 			}
 			random := make([]byte, 32)
@@ -420,7 +475,8 @@ func (a *App) routes() {
 		})
 	})
 	a.route("GET /api/auth/me", "ui", func(w http.ResponseWriter, r *http.Request) any { return row{"username": a.auth(r)} })
-	a.route("POST /api/auth/logout", "ui", func(w http.ResponseWriter, r *http.Request) any {
+	// Logout needs no live session: an expired cookie must still be cleared.
+	a.route("POST /api/auth/logout", "origin", func(w http.ResponseWriter, r *http.Request) any {
 		return a.withStore(func() any {
 			token := ""
 			if c, e := r.Cookie("dns_guard_session"); e == nil {
@@ -461,6 +517,21 @@ func (a *App) routes() {
 				}
 			}
 			a.s.event("info", "system", "Integration settings updated", nil, nil)
+			return a.settingsView()
+		})
+	})
+	a.route("DELETE /api/integrations/{name}", "ui", func(w http.ResponseWriter, r *http.Request) any {
+		keys := map[string][]string{"cloudflare": {"cloudflare_api_token"}, "remnawave": {"remnawave_url", "remnawave_api_token"}}[r.PathValue("name")]
+		if keys == nil {
+			fail(404, "Integration not found")
+		}
+		return a.withStore(func() any {
+			a.s.transaction(func() {
+				for _, key := range keys {
+					a.s.exec("DELETE FROM settings WHERE key=?", key)
+				}
+				a.s.event("warning", "system", "Integration disconnected: "+r.PathValue("name"), nil, nil)
+			})
 			return a.settingsView()
 		})
 	})

@@ -202,12 +202,23 @@ func (a *App) pollChecker(data Poll) []row {
 		return jobs
 	}
 	s.ensureCheckerSchedule(data.AgentID)
+	type poolProfile struct {
+		pool    row
+		profile Profile
+	}
+	// Decrypt each pool profile once per poll, not once per due target.
+	profiles := map[string]poolProfile{}
 	for _, target := range s.all("SELECT targets.* FROM targets JOIN pools ON pools.id=targets.pool_id JOIN target_checks c ON c.target_id=targets.id AND c.agent_id=? WHERE profile IS NOT NULL AND c.next_due<=? AND "+probeEligibleTarget+" AND NOT EXISTS (SELECT 1 FROM jobs WHERE target_id=targets.id AND agent_id=? AND consumed=0) ORDER BY c.next_due,targets.id", data.AgentID, now, data.AgentID) {
 		if len(jobs) >= capacity {
 			break
 		}
-		pool := a.pool(str(target["pool_id"]))
-		profile := s.profile(pool)
+		cached, ok := profiles[str(target["pool_id"])]
+		if !ok {
+			pool := a.pool(str(target["pool_id"]))
+			cached = poolProfile{pool, s.profile(pool)}
+			profiles[str(target["pool_id"])] = cached
+		}
+		pool, profile := cached.pool, cached.profile
 		if !supportsProbeProfile(data.Version, profile) {
 			continue
 		}
@@ -268,6 +279,11 @@ func (a *App) recordProbe(target, pool, agent row, result Result, now float64) {
 			a.reconciler.queueLocked(str(target["id"]), "auto_restore")
 		}
 	}
+	if !probeEventChanged(check, outcome, errorValue) {
+		// Repeated identical observations only advance the streak. Logging each
+		// one floods the journal and hides DNS changes.
+		return
+	}
 	message, level := "Probe failed: "+reason, "warning"
 	if result.OK {
 		message, level = "Probe succeeded", "info"
@@ -275,6 +291,18 @@ func (a *App) recordProbe(target, pool, agent row, result Result, now float64) {
 		message, level = "Probe inconclusive: "+reason, "error"
 	}
 	s.event(level, "check", "Agent "+agentID+": "+message, pool["id"], target["id"])
+}
+
+// probeEventChanged reports whether an observation differs from the previous
+// one recorded for the same (target, agent) pair.
+func probeEventChanged(previous row, outcome, errorValue any) bool {
+	if previous == nil || previous["last_checked_at"] == nil {
+		return true
+	}
+	if (previous["outcome"] == nil) != (outcome == nil) || outcome != nil && truth(previous["outcome"]) != truth(outcome) {
+		return true
+	}
+	return str(previous["last_error"]) != str(errorValue)
 }
 
 // A scheduler delay makes old evidence stale for DNS, but does not interrupt

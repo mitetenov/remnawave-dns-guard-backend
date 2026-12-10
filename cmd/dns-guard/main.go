@@ -51,7 +51,7 @@ func main() {
 			e = guard.RestoreDatabase(cfg.DatabasePath, *restore)
 		}
 		if e != nil {
-			log.Fatal("database operation failed; verify paths, permissions, integrity and that backend is stopped for restore")
+			log.Fatalf("database operation failed: %v; verify paths, permissions, integrity and that backend is stopped for restore", e)
 		}
 		return
 	}

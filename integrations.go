@@ -54,16 +54,17 @@ func (c *Cloudflare) request(method, path string, params url.Values, payload any
 	}
 	response, e := c.client.Do(req)
 	if e != nil {
-		return nil, integration("Cloudflare API unavailable or request rejected")
+		return nil, integration("Cloudflare API unavailable: connection failed or timed out")
 	}
 	defer response.Body.Close()
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return nil, integration("Cloudflare API unavailable or request rejected")
-	}
 	var out row
 	dec := json.NewDecoder(io.LimitReader(response.Body, 4<<20))
-	if e = dec.Decode(&out); e != nil {
-		return nil, integration("Cloudflare API unavailable or request rejected")
+	decodeErr := dec.Decode(&out)
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return nil, cloudflareStatusError(response.StatusCode, out)
+	}
+	if decodeErr != nil {
+		return nil, integration("Cloudflare returned an invalid response")
 	}
 	if out == nil || out["success"] != true {
 		return nil, integration("Cloudflare rejected the operation; verify token permissions and zone")
@@ -73,6 +74,30 @@ func (c *Cloudflare) request(method, path string, params url.Values, payload any
 	}
 	return out, nil
 }
+
+// cloudflareStatusError names the failure class without echoing provider
+// messages, which may include submitted values.
+func cloudflareStatusError(status int, body row) *IntegrationError {
+	code := ""
+	if errs, ok := body["errors"].([]any); ok && len(errs) > 0 {
+		if first, ok := errs[0].(map[string]any); ok {
+			if n, ok := first["code"].(float64); ok && n == float64(int(n)) {
+				code = ", code " + strconv.Itoa(int(n))
+			}
+		}
+	}
+	switch {
+	case status == http.StatusUnauthorized || status == http.StatusForbidden:
+		return integration("Cloudflare rejected the API token (HTTP " + strconv.Itoa(status) + code + "); verify Zone:Read and DNS:Edit permissions for this zone")
+	case status == http.StatusTooManyRequests:
+		return integration("Cloudflare rate limit reached (HTTP 429); the operation will be retried")
+	case status >= 500:
+		return integration("Cloudflare API temporarily unavailable (HTTP " + strconv.Itoa(status) + ")")
+	default:
+		return integration("Cloudflare rejected the request (HTTP " + strconv.Itoa(status) + code + ")")
+	}
+}
+
 func (c *Cloudflare) pages(path string, params url.Values) ([]row, error) {
 	out := []row{}
 	pageSize := "100"
