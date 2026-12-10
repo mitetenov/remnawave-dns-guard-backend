@@ -65,7 +65,7 @@ func (s *Store) initializeManagedServers() {
 	for _, column := range s.all("PRAGMA table_info(managed_servers)") {
 		existing[str(column["name"])] = true
 	}
-	for _, name := range []string{"playbook", "inventory_group", "template_name"} {
+	for _, name := range []string{"playbook", "inventory_group", "template_name", "run_log"} {
 		if !existing[name] {
 			s.exec("ALTER TABLE managed_servers ADD COLUMN " + name + " TEXT")
 		}
@@ -90,6 +90,7 @@ func (a *App) managedServerRoutes() {
 		}
 		return roles
 	})
+	a.managedServerLogRoute()
 	a.route("GET /api/servers/playbooks", "ui", func(w http.ResponseWriter, r *http.Request) any {
 		w.Header().Set("Cache-Control", "no-store")
 		playbooks, err := managedServerPlaybooks(newManagedServerAnsible(a.s).repoDir)
