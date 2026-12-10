@@ -166,26 +166,36 @@ func (m *managedServerRuns) start(id string, request managedServerRunRequest) an
 		// Variables entered for this run override the template.
 		maps.Copy(plan.vars, vars)
 		m.a.s.exec(`UPDATE managed_servers SET role=NULLIF(?,''),playbook=NULLIF(?,''),inventory_group=NULLIF(?,''),template_name=?,
- run_status='running',run_error=NULL,run_started_at=?,run_finished_at=NULL WHERE id=?`,
+ run_status='running',run_error=NULL,run_log=NULL,run_started_at=?,run_finished_at=NULL WHERE id=?`,
 			plan.role, plan.playbook, plan.group, templateName, iso(time.Now()), id)
 		return m.a.s.one("SELECT "+managedServerPublicColumns+" FROM managed_servers WHERE id=?", id)
 	})
 	m.done.Go(func() {
 		ctx, cancel := context.WithTimeout(m.ctx, timeout)
 		defer cancel()
+		log := &managedRunLog{}
+		stop, following := make(chan struct{}), make(chan struct{})
+		go func() {
+			defer close(following)
+			m.follow(id, log, stop)
+		}()
 		status, detail := "complete", ""
-		if err := runManagedServerAnsible(ctx, runner, server, plan); err != nil {
+		if err := runManagedServerAnsible(ctx, runner, server, plan, log); err != nil {
 			status, detail = "failed", err.Error()
+			log.note("DNS Guard: " + detail)
 		}
+		close(stop)
+		<-following
 		m.a.withStore(func() any {
-			m.a.s.exec(`UPDATE managed_servers SET run_status=?,run_error=NULLIF(?,''),run_finished_at=? WHERE id=?`, status, detail, iso(time.Now()), id)
+			m.a.s.exec(`UPDATE managed_servers SET run_status=?,run_error=NULLIF(?,''),run_finished_at=?,run_log=? WHERE id=?`,
+				status, detail, iso(time.Now()), m.a.s.cipher.encrypt([]byte(log.text())), id)
 			return nil
 		})
 	})
 	return started
 }
 
-func runManagedServerAnsible(ctx context.Context, runner *ansibleRunner, server row, plan managedServerRun) error {
+func runManagedServerAnsible(ctx context.Context, runner *ansibleRunner, server row, plan managedServerRun, log *managedRunLog) error {
 	work, err := runner.createAnsibleWorkspace(ctx, managedServerHostAlias+" "+str(server["host_key"])+"\n")
 	if err != nil {
 		return errors.New("не удалось подготовить SSH-ключ Ansible")
@@ -259,11 +269,18 @@ func runManagedServerAnsible(ctx context.Context, runner *ansibleRunner, server 
 	if plan.role != "" {
 		args = append(args, "--extra-vars", "@"+filepath.Join(work, "vars.json"))
 	}
+	output, err := os.OpenFile(filepath.Join(work, "ansible.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return errors.New("не удалось подготовить журнал Ansible")
+	}
+	defer output.Close()
+	log.attach(output.Name())
+	defer log.detach()
 	cmd := ansibleCommand(ctx, "ansible-playbook", append(args, "--", playbook)...)
-	cmd.Dir = work
+	cmd.Dir, cmd.Stdout, cmd.Stderr = work, output, output
 	cmd.Env = append(runner.environment(work), "ANSIBLE_ROLES_PATH="+filepath.Join(runner.repoDir, "roles"),
 		"ANSIBLE_COLLECTIONS_PATH="+filepath.Join(runner.repoDir, "collections"), "ANSIBLE_COLLECTIONS_SCAN_SYS_PATH=False",
-		"ANSIBLE_LOCAL_TEMP="+filepath.Join(work, "ansible-tmp"))
+		"ANSIBLE_LOCAL_TEMP="+filepath.Join(work, "ansible-tmp"), "ANSIBLE_NOCOLOR=True", "PYTHONUNBUFFERED=1")
 	if err := cmd.Run(); err != nil {
 		failed, timedOut := "роль Ansible завершилась с ошибкой", "истекло время выполнения роли Ansible"
 		if plan.playbook != "" {
