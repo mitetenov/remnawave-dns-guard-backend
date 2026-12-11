@@ -22,7 +22,8 @@ RUN apk add --no-cache ansible-core ca-certificates git
 COPY docker/public_group_vars.py /usr/local/lib/dns-guard/public_group_vars.py
 WORKDIR /opt/dns-guard/ansible
 # Export the Ansible roles, playbooks and shared assets. Group variables with plain-text
-# secrets and the upstream Grafana tokens are removed before this build step writes a layer.
+# secrets, unencrypted files in secrets/ and the upstream Grafana tokens are removed before
+# this build step writes a layer.
 RUN --mount=type=secret,id=ansible_repo_token,required=true set -eu; \
     source_dir=$(mktemp -d); \
     trap 'rm -rf "$source_dir"' EXIT; \
@@ -31,13 +32,21 @@ RUN --mount=type=secret,id=ansible_repo_token,required=true set -eu; \
         -c 'credential.helper=!f() { if [ "$1" = get ]; then printf "username=x-access-token\npassword=%s\n" "$(cat /run/secrets/ansible_repo_token)"; fi; }; f' \
         fetch -q --depth=1 https://github.com/mitetenov/ansible.git "$ANSIBLE_REVISION"; \
     set -- roles; \
-    for asset in requirements.yml files playbooks inventory/group_vars; do \
+    for asset in requirements.yml files playbooks inventory/group_vars secrets; do \
         if git -C "$source_dir" cat-file -e "FETCH_HEAD:$asset" 2>/dev/null; then set -- "$@" "$asset"; fi; \
     done; \
     git -C "$source_dir" archive -o "$source_dir/ansible-assets.tar" FETCH_HEAD "$@"; \
     tar -xf "$source_dir/ansible-assets.tar"; \
     find . -type f \( -name '.env' -o \( -name '.env.*' ! -name '.env.example' \) -o -name '*.pem' -o -name '*.key' \) -delete; \
     python3 -I /usr/local/lib/dns-guard/public_group_vars.py inventory/group_vars; \
+    if [ -d secrets ]; then \
+        find secrets -type f | while IFS= read -r file; do \
+            if ! head -n 1 "$file" | grep -q '^\$ANSIBLE_VAULT;'; then \
+                echo "WARNING: skipped $file: not encrypted with Ansible Vault" >&2; \
+                rm -f "$file"; \
+            fi; \
+        done; \
+    fi; \
     alloy=roles/common/templates/alloy/config.alloy.j2; \
     if [ -f "$alloy" ]; then \
         test "$(grep -Ec '^[[:space:]]*password[[:space:]]*=' "$alloy")" -eq 2; \

@@ -215,6 +215,9 @@ test ! -e "$PWD/vars.json"
 			t.Fatalf("inventory host variable %s = %#v, want %#v (%s)", name, host[name], value, raw)
 		}
 	}
+	if _, set := host["ssl_bootstrap_strategy"]; set {
+		t.Fatalf("DNS-01 was selected without a Cloudflare token: %s", raw)
+	}
 
 	write("ansible-vault", "#!/bin/sh\nset -eu\ntest \"$1\" = view\nprintf 'common_alloy_grafana_token: glc_test\\nssl_certbot_cloudflare_api_token: cf_test_token\\n'\n")
 	app.s.set(ansibleVaultVariablesKey, "$ANSIBLE_VAULT;1.1;AES256\n6161\n")
