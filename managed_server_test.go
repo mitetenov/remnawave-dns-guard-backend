@@ -272,6 +272,32 @@ cp "$PWD/group_vars/all.yml" "${0%/*}/run-group-vars.yml"
 	if got := register("removed", mac); got.Code != http.StatusConflict {
 		t.Fatalf("registration with a deleted key: %d %s", got.Code, got.Body)
 	}
+
+	// Deleting a server removes its row with the pinned host key; a running server stays.
+	app.s.exec("UPDATE managed_servers SET run_status='running' WHERE id=?", id)
+	if got := send(http.MethodDelete, "/api/servers/"+id, nil); got.Code != http.StatusConflict || storedHostKey() != reinstalledHostKey {
+		t.Fatalf("delete during a run: %d %s", got.Code, got.Body)
+	}
+	app.s.exec("UPDATE managed_servers SET run_status='complete' WHERE id=?", id)
+	if got := send(http.MethodDelete, "/api/servers/"+id, nil); got.Code != http.StatusOK {
+		t.Fatalf("delete server: %d %s", got.Code, got.Body)
+	}
+	if app.s.one("SELECT id FROM managed_servers WHERE id=?", id) != nil {
+		t.Fatal("the deleted server row and its host key remained")
+	}
+	if got := request(http.MethodGet, "/api/servers"); strings.Contains(got.Body.String(), `"id":"`+id+`"`) {
+		t.Fatalf("the deleted server is still listed: %s", got.Body)
+	}
+	if got := send(http.MethodDelete, "/api/servers/"+id, nil); got.Code != http.StatusNotFound {
+		t.Fatalf("delete a missing server: %d %s", got.Code, got.Body)
+	}
+	if got := post("/api/servers/"+id+"/ansible", row{"role": "new_role"}); got.Code != http.StatusNotFound {
+		t.Fatalf("run on a deleted server: %d %s", got.Code, got.Body)
+	}
+	// The same address and login can be added again with the key the server presents now.
+	if got := register("ubuntu"); got.Code != http.StatusOK || strings.Contains(got.Body.String(), `"id":"`+id+`"`) {
+		t.Fatalf("registration after delete: %d %s", got.Code, got.Body)
+	}
 }
 
 func TestSingleExtraSSHKeyBecomesNamedKey(t *testing.T) {
