@@ -17,13 +17,13 @@ RUN --mount=type=cache,id=guard-backend-go-build,target=/root/.cache/go-build \
     && chmod 1777 /out/tmp
 
 FROM --platform=$BUILDPLATFORM alpine:3.24 AS ansible
-ARG ANSIBLE_REVISION=b0da191de3c5227fff4b4df43702fca38ad7771b
+ARG ANSIBLE_REVISION=0f1031f73e700f5b05edbdfe378cdb0682295acf
 RUN apk add --no-cache ansible-core ca-certificates git
 COPY docker/public_group_vars.py /usr/local/lib/dns-guard/public_group_vars.py
 WORKDIR /opt/dns-guard/ansible
-# Export the Ansible roles, playbooks and shared assets. Group variables with plain-text
-# secrets, unencrypted files in secrets/ and the upstream Grafana tokens are removed before
-# this build step writes a layer.
+# Export the Ansible roles, playbooks and shared assets as they are in the repository.
+# Group variables with plain-text secrets and unencrypted files in secrets/ are removed
+# before this build step writes a layer.
 RUN --mount=type=secret,id=ansible_repo_token,required=true set -eu; \
     source_dir=$(mktemp -d); \
     trap 'rm -rf "$source_dir"' EXIT; \
@@ -46,19 +46,6 @@ RUN --mount=type=secret,id=ansible_repo_token,required=true set -eu; \
                 rm -f "$file"; \
             fi; \
         done; \
-    fi; \
-    alloy=roles/common/templates/alloy/config.alloy.j2; \
-    if [ -f "$alloy" ]; then \
-        test "$(grep -Ec '^[[:space:]]*password[[:space:]]*=' "$alloy")" -eq 2; \
-        sed -i \
-            -e '/^prometheus\.remote_write "metrics_service" {$/,/^}$/s/^\([[:space:]]*password[[:space:]]*=[[:space:]]*\).*$/\1{{ grafana_cloud_prometheus_token | to_json }}/' \
-            -e '/^loki\.write "grafana_cloud_loki" {$/,/^}$/s/^\([[:space:]]*password[[:space:]]*=[[:space:]]*\).*$/\1{{ grafana_cloud_loki_token | to_json }}/' \
-            "$alloy"; \
-        grep -Fq '{{ grafana_cloud_prometheus_token | to_json }}' "$alloy"; \
-        grep -Fq '{{ grafana_cloud_loki_token | to_json }}' "$alloy"; \
-        tasks=roles/common/tasks/alloy.yml; \
-        sed -i '/^- name: Alloy config$/a\  no_log: true\n  diff: false' "$tasks"; \
-        grep -Fqx '  no_log: true' "$tasks"; \
     fi; \
     git -C "$source_dir" rev-parse FETCH_HEAD > REVISION
 

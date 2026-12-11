@@ -11,7 +11,6 @@ func (a *App) ansibleSettingsRoutes() {
 		return a.withStore(func() any {
 			return row{
 				"ansible_vault_password_configured": a.s.get(ansibleVaultPasswordKey) != "" || os.Getenv("ANSIBLE_VAULT_PASSWORD_FILE") != "",
-				"ansible_vault_file_configured":     a.s.get(ansibleVaultVariablesKey) != "",
 				"ansible_ssh_key_configured":        a.s.get(ansibleSSHKey) != "" || os.Getenv("ANSIBLE_SSH_KEY") != "",
 			}
 		})
@@ -22,23 +21,15 @@ func (a *App) ansibleSettingsRoutes() {
 func (a *App) saveAnsibleSettings(w http.ResponseWriter, r *http.Request) any {
 	var data struct {
 		Password *string `json:"vault_password"`
-		File     *string `json:"vault_file"`
 		SSHKey   *string `json:"ssh_private_key"`
 	}
 	bodyObject(w, r, &data, nil)
-	if data.Password == nil && data.File == nil && data.SSHKey == nil {
+	if data.Password == nil && data.SSHKey == nil {
 		invalid("request")
 	}
 	if data.Password != nil && (!textLength(*data.Password, 1, 4096) || strings.TrimSpace(*data.Password) == "" ||
 		strings.ContainsAny(*data.Password, "\r\n\x00")) {
 		invalid("vault_password")
-	}
-	var file string
-	if data.File != nil {
-		file = strings.ReplaceAll(strings.TrimSpace(*data.File), "\r\n", "\n") + "\n"
-		if !validAnsibleVaultFile(file) {
-			invalid("vault_file")
-		}
 	}
 	var sshKey string
 	if data.SSHKey != nil {
@@ -54,9 +45,6 @@ func (a *App) saveAnsibleSettings(w http.ResponseWriter, r *http.Request) any {
 		a.s.transaction(func() {
 			if data.Password != nil {
 				a.s.set(ansibleVaultPasswordKey, *data.Password)
-			}
-			if data.File != nil {
-				a.s.set(ansibleVaultVariablesKey, file)
 			}
 			if sshKey != "" {
 				a.s.set(ansibleSSHKey, sshKey)

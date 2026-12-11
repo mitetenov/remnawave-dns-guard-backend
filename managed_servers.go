@@ -71,6 +71,7 @@ func (s *Store) initializeManagedServers() {
 		}
 	}
 	s.initializeAnsibleTemplates()
+	s.exec("DELETE FROM settings WHERE key=?", retiredAnsibleVaultVariablesKey)
 	s.exec(`UPDATE managed_servers SET run_status='failed',run_error='Работа backend прервалась',run_finished_at=? WHERE run_status='running'`, iso(time.Now()))
 }
 

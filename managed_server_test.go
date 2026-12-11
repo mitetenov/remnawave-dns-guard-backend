@@ -157,7 +157,7 @@ cp "$PWD/group_vars/all.yml" "${0%/*}/run-group-vars.yml"
 	if err != nil || strings.Contains(string(vars), password) || !strings.Contains(string(vars), `"ansible_become":true`) ||
 		!strings.Contains(string(vars), `"ansible_user":"ubuntu"`) || !strings.Contains(string(vars), "PreferredAuthentications=publickey") ||
 		!strings.Contains(string(vars), `"setup":{"enabled":true,"ports":[22,2222]}`) || !strings.Contains(string(vars), `"role_default":"override"`) ||
-		!strings.Contains(string(vars), filepath.Join(repo, "files", "nodes")) || !strings.Contains(string(vars), `"ssl_bootstrap_strategy":"dns_cloudflare"`) {
+		!strings.Contains(string(vars), filepath.Join(repo, "files", "nodes")) || strings.Contains(string(vars), "ssl_bootstrap_strategy") {
 		t.Fatalf("unexpected Ansible variables: %s, %v", vars, err)
 	}
 	shared, err := os.ReadFile(filepath.Join(dir, "run-group-vars.yml"))

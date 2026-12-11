@@ -205,8 +205,7 @@ func runManagedServerAnsible(ctx context.Context, runner *ansibleRunner, server 
 	if err := linkManagedServerGroupVars(work, runner.repoDir); err != nil {
 		return errors.New("не удалось загрузить общие переменные Ansible")
 	}
-	vault := runner.vaultSettings()
-	runner, err = runner.withVaultPassword(work, vault.password)
+	runner, err = runner.withVaultPassword(work, runner.vaultPassword())
 	if err != nil {
 		return err
 	}
@@ -220,31 +219,11 @@ func runManagedServerAnsible(ctx context.Context, runner *ansibleRunner, server 
 		"ansible_become_flags": "-H -n", "ansible_become_password": "",
 		"stack_files_playbook_dir": filepath.Join(runner.repoDir, "files"),
 	}
-	// Defaults yield to the run variables, unlike hostVars. With a Cloudflare token,
-	// certbot uses DNS-01, which does not depend on where the domain's A record points.
-	defaults := row{}
-	if vault.variables != "" {
-		tokens, err := runner.readAnsibleVault(ctx, work, vault.variables)
-		if err != nil {
-			return err
-		}
-		for name, value := range tokens {
-			hostVars[name] = value
-		}
-		if tokens[cloudflareVaultKey] != "" {
-			defaults["ssl_bootstrap_strategy"] = "dns_cloudflare"
-		}
-	}
-	// The ssl role loads secrets/cloudflare.yml itself; the run supplies the Vault password.
-	if runner.vaultPasswordFile != "" && regularFile(filepath.Join(runner.repoDir, managedServerCloudflareSecrets)) {
-		defaults["ssl_bootstrap_strategy"] = "dns_cloudflare"
-	}
 	files := map[string]any{}
 	var playbook string
 	if plan.role != "" {
 		// A single role runs with extra vars, so the values beat role and group defaults.
-		vars := maps.Clone(defaults)
-		maps.Copy(vars, hostVars)
+		vars := maps.Clone(hostVars)
 		maps.Copy(vars, plan.vars)
 		files["inventory.yml"] = row{"all": row{"hosts": row{managedServerHostAlias: row{}}}}
 		files["vars.json"] = vars
@@ -258,7 +237,6 @@ func runManagedServerAnsible(ctx context.Context, runner *ansibleRunner, server 
 		// A playbook gets the values as inventory host vars, like host_vars/<host>.yml: they override
 		// group_vars, while the playbook's own set_fact calls (such as SSH port switching) still apply.
 		vars := row{"node_initial_ssh_port": num(server["port"])}
-		maps.Copy(vars, defaults)
 		maps.Copy(vars, plan.vars)
 		maps.Copy(vars, hostVars)
 		host := row{managedServerHostAlias: vars}
@@ -316,13 +294,6 @@ func runManagedServerAnsible(ctx context.Context, runner *ansibleRunner, server 
 		return errors.New("не удалось запустить Ansible")
 	}
 	return nil
-}
-
-const managedServerCloudflareSecrets = "secrets/cloudflare.yml"
-
-func regularFile(path string) bool {
-	info, err := os.Stat(path)
-	return err == nil && info.Mode().IsRegular()
 }
 
 // linkManagedServerSecrets creates work/playbooks for the generated role playbook and links
