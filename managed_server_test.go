@@ -201,6 +201,51 @@ cp "$PWD/group_vars/all.yml" "${0%/*}/run-group-vars.yml"
 	if err != nil || string(shared) != "role_default: common\n" {
 		t.Fatalf("the role workspace did not contain common variables: %s, %v", shared, err)
 	}
+
+	// An extra public key from the Ansible settings is installed on request, once.
+	register := func(username string, extra bool) *httptest.ResponseRecorder {
+		t.Helper()
+		return post("/api/servers", row{"address": "host.example:2222", "username": username, "password": password,
+			"host_key": reinstalledHostKey, "install_extra_key": extra})
+	}
+	if got := register("deploy", true); got.Code != http.StatusConflict {
+		t.Fatalf("extra key without settings: %d %s", got.Code, got.Body)
+	}
+	const laptopKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIC"
+	for _, invalidKey := range []string{"ssh-ed25519 not-a-key", laptopKey + "\n" + laptopKey, laptopKey + " bad\x01comment"} {
+		if got := send(http.MethodPut, "/api/settings/ansible", row{"extra_ssh_public_key": invalidKey}); got.Code != http.StatusUnprocessableEntity {
+			t.Fatalf("invalid extra key %q: %d %s", invalidKey, got.Code, got.Body)
+		}
+	}
+	if got := send(http.MethodPut, "/api/settings/ansible", row{"extra_ssh_public_key": " " + laptopKey + " me@laptop \n"}); got.Code != http.StatusOK {
+		t.Fatalf("save extra key: %d %s", got.Code, got.Body)
+	}
+	if got := request(http.MethodGet, "/api/settings/ansible"); !strings.Contains(got.Body.String(), `"key":"`+laptopKey+` me@laptop"`) ||
+		!strings.Contains(got.Body.String(), managedServerFingerprint(laptopKey)) {
+		t.Fatalf("settings: %s", got.Body)
+	}
+	before, _ := os.ReadFile(filepath.Join(dir, "home/.ssh/authorized_keys"))
+	if got := register("deploy", false); got.Code != http.StatusOK {
+		t.Fatalf("registration without the extra key: %d %s", got.Code, got.Body)
+	}
+	if keys, _ := os.ReadFile(filepath.Join(dir, "home/.ssh/authorized_keys")); string(keys) != string(before) {
+		t.Fatalf("authorized_keys changed without the extra key: %q", keys)
+	}
+	for _, username := range []string{"admin", "operator"} {
+		if got := register(username, true); got.Code != http.StatusOK {
+			t.Fatalf("registration with the extra key: %d %s", got.Code, got.Body)
+		}
+	}
+	if keys, _ := os.ReadFile(filepath.Join(dir, "home/.ssh/authorized_keys")); string(keys) != string(before)+laptopKey+" me@laptop\n" {
+		t.Fatalf("authorized_keys with the extra key: %q", keys)
+	}
+	if got := send(http.MethodPut, "/api/settings/ansible", row{"extra_ssh_public_key": ""}); got.Code != http.StatusOK ||
+		app.s.get(extraSSHPublicKey) != "" {
+		t.Fatalf("remove extra key: %d %s", got.Code, got.Body)
+	}
+	if got := request(http.MethodGet, "/api/settings/ansible"); !strings.Contains(got.Body.String(), `"extra_ssh_public_key":null`) {
+		t.Fatalf("settings after removal: %s", got.Body)
+	}
 }
 
 func TestServerManagementUpgradeRetiresLegacyJobs(t *testing.T) {

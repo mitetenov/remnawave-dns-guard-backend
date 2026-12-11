@@ -44,20 +44,30 @@ func managedServerFingerprint(key string) string {
 	return "SHA256:" + base64.RawStdEncoding.EncodeToString(digest[:])
 }
 
-const installManagedServerKey = `set -eu
+// installManagedServerKeys appends each public key read from stdin to authorized_keys,
+// skipping keys already present with any options or comment.
+const installManagedServerKeys = `set -euf
 umask 077
-IFS= read -r public_key
 mkdir -p "$HOME/.ssh"
 chmod 700 "$HOME/.ssh"
 key_file="$HOME/.ssh/authorized_keys"
 touch "$key_file"
 chmod 600 "$key_file"
-if ! grep -Fxq -- "$public_key" "$key_file"; then
-    printf '\n%s\n' "$public_key" >> "$key_file"
+if [ -s "$key_file" ] && [ -n "$(tail -c 1 "$key_file")" ]; then
+    printf '\n' >> "$key_file"
 fi
+while IFS= read -r public_key; do
+    [ -n "$public_key" ] || continue
+    set -- $public_key
+    if ! awk -v t="$1" -v k="$2" '{for (i = 1; i < NF; i++) if ($i == t && $(i + 1) == k) found = 1} END {exit !found}' "$key_file"; then
+        printf '%s\n' "$public_key" >> "$key_file"
+    fi
+done
 `
 
-func registerManagedServerSSH(ctx context.Context, store *Store, address managedServerAddress, username, password, hostKey string) error {
+// registerManagedServerSSH installs the DNS Guard login key and any extraKeys with the
+// password, then checks a public-key login.
+func registerManagedServerSSH(ctx context.Context, store *Store, address managedServerAddress, username, password, hostKey string, extraKeys ...string) error {
 	runner := newManagedServerAnsible(store)
 	work, err := runner.createAnsibleWorkspace(ctx, managedServerHostAlias+" "+hostKey+"\n")
 	if err != nil {
@@ -77,10 +87,10 @@ func registerManagedServerSSH(ctx context.Context, store *Store, address managed
 	knownHosts := filepath.Join(work, "known_hosts")
 	passwordArgs := append(pinnedSSHOptions(knownHosts, managedServerHostAlias, 1, "no", ""), base...)
 	passwordArgs = append(passwordArgs, "-o", "NumberOfPasswordPrompts=1", "-o", "PreferredAuthentications=password,keyboard-interactive",
-		"-o", "PubkeyAuthentication=no", "--", address.host, "sh -c '"+strings.ReplaceAll(installManagedServerKey, "'", "'\"'\"'")+"'")
+		"-o", "PubkeyAuthentication=no", "--", address.host, "sh -c '"+strings.ReplaceAll(installManagedServerKeys, "'", "'\"'\"'")+"'")
 	install := ansibleCommand(ctx, "ssh", passwordArgs...)
 	install.Env = append([]string{"PATH=" + os.Getenv("PATH"), "LC_ALL=C"}, askpass...)
-	install.Stdin = strings.NewReader(key + "\n")
+	install.Stdin = strings.NewReader(strings.Join(append([]string{key}, extraKeys...), "\n") + "\n")
 	err = install.Run()
 	closePassword()
 	if err != nil {

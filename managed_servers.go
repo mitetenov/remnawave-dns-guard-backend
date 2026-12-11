@@ -168,6 +168,8 @@ func (a *App) managedServerRoutes() {
 			Username string `json:"username"`
 			Password string `json:"password"`
 			HostKey  string `json:"host_key"`
+			// InstallExtraKey also installs the extra public key from the Ansible settings.
+			InstallExtraKey bool `json:"install_extra_key"`
 		}{Username: "root"}
 		bodyObject(w, r, &data, []string{"address", "password", "host_key"})
 		address, valid := parseManagedServerAddress(data.Address)
@@ -191,15 +193,23 @@ func (a *App) managedServerRoutes() {
 		}
 		defer a.serverRegistrations.Delete(registration)
 		lookup := "SELECT " + managedServerPublicColumns + " FROM managed_servers WHERE host=? AND port=? AND username=?"
+		var extraKeys []string
 		a.withStore(func() any {
 			if a.s.one(lookup, address.host, address.port, username) != nil {
 				fail(http.StatusConflict, "Сервер с этим адресом и логином уже добавлен")
+			}
+			if data.InstallExtraKey {
+				key := a.s.get(extraSSHPublicKey)
+				if key == "" {
+					fail(http.StatusConflict, "Дополнительный SSH-ключ не задан в настройках Ansible")
+				}
+				extraKeys = append(extraKeys, key)
 			}
 			return nil
 		})
 		ctx, cancel := context.WithTimeout(r.Context(), 40*time.Second)
 		defer cancel()
-		if err := registerManagedServerSSH(ctx, a.s, address, username, data.Password, hostKey); err != nil {
+		if err := registerManagedServerSSH(ctx, a.s, address, username, data.Password, hostKey, extraKeys...); err != nil {
 			fail(http.StatusBadGateway, err.Error())
 		}
 		return a.withStore(func() any {
