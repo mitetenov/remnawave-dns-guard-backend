@@ -202,49 +202,97 @@ cp "$PWD/group_vars/all.yml" "${0%/*}/run-group-vars.yml"
 		t.Fatalf("the role workspace did not contain common variables: %s, %v", shared, err)
 	}
 
-	// An extra public key from the Ansible settings is installed on request, once.
-	register := func(username string, extra bool) *httptest.ResponseRecorder {
+	// Saved named public keys are installed when selected, each only once.
+	register := func(username string, ids ...string) *httptest.ResponseRecorder {
 		t.Helper()
-		return post("/api/servers", row{"address": "host.example:2222", "username": username, "password": password,
-			"host_key": reinstalledHostKey, "install_extra_key": extra})
+		data := row{"address": "host.example:2222", "username": username, "password": password, "host_key": reinstalledHostKey}
+		if ids != nil {
+			data["ssh_key_ids"] = ids
+		}
+		return post("/api/servers", data)
 	}
-	if got := register("deploy", true); got.Code != http.StatusConflict {
-		t.Fatalf("extra key without settings: %d %s", got.Code, got.Body)
+	if got := register("deploy", "missing"); got.Code != http.StatusConflict {
+		t.Fatalf("unknown SSH key: %d %s", got.Code, got.Body)
 	}
-	const laptopKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIC"
-	for _, invalidKey := range []string{"ssh-ed25519 not-a-key", laptopKey + "\n" + laptopKey, laptopKey + " bad\x01comment"} {
-		if got := send(http.MethodPut, "/api/settings/ansible", row{"extra_ssh_public_key": invalidKey}); got.Code != http.StatusUnprocessableEntity {
-			t.Fatalf("invalid extra key %q: %d %s", invalidKey, got.Code, got.Body)
+	const macKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIC"
+	const workKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMD"
+	for _, invalidKey := range []row{{"name": "mac", "key": "ssh-ed25519 not-a-key"}, {"name": "mac", "key": macKey + "\n" + macKey},
+		{"name": "mac", "key": macKey + " bad\x01comment"}, {"name": " ", "key": macKey}, {"name": "bad\nname", "key": macKey}} {
+		if got := post("/api/settings/ssh-keys", invalidKey); got.Code != http.StatusUnprocessableEntity {
+			t.Fatalf("invalid SSH key %v: %d %s", invalidKey, got.Code, got.Body)
 		}
 	}
-	if got := send(http.MethodPut, "/api/settings/ansible", row{"extra_ssh_public_key": " " + laptopKey + " me@laptop \n"}); got.Code != http.StatusOK {
-		t.Fatalf("save extra key: %d %s", got.Code, got.Body)
+	saveKey := func(name, key string) string {
+		t.Helper()
+		got := post("/api/settings/ssh-keys", row{"name": name, "key": key})
+		var saved row
+		if got.Code != http.StatusOK || json.Unmarshal(got.Body.Bytes(), &saved) != nil || saved["fingerprint"] != managedServerFingerprint(strings.TrimSpace(key)) {
+			t.Fatalf("save SSH key %s: %d %s", name, got.Code, got.Body)
+		}
+		return str(saved["id"])
 	}
-	if got := request(http.MethodGet, "/api/settings/ansible"); !strings.Contains(got.Body.String(), `"key":"`+laptopKey+` me@laptop"`) ||
-		!strings.Contains(got.Body.String(), managedServerFingerprint(laptopKey)) {
-		t.Fatalf("settings: %s", got.Body)
+	mac := saveKey(" mac ", " "+macKey+" me@laptop \n")
+	work := saveKey("work", workKey)
+	if got := post("/api/settings/ssh-keys", row{"name": "MAC", "key": workKey}); got.Code != http.StatusConflict {
+		t.Fatalf("duplicate name: %d %s", got.Code, got.Body)
+	}
+	if got := post("/api/settings/ssh-keys", row{"name": "other", "key": macKey + " other comment"}); got.Code != http.StatusConflict {
+		t.Fatalf("duplicate key: %d %s", got.Code, got.Body)
+	}
+	var listed []row
+	if got := request(http.MethodGet, "/api/settings/ssh-keys"); json.Unmarshal(got.Body.Bytes(), &listed) != nil || len(listed) != 2 ||
+		listed[0]["name"] != "mac" || listed[0]["key"] != macKey+" me@laptop" || listed[1]["name"] != "work" {
+		t.Fatalf("SSH keys: %s", got.Body)
 	}
 	before, _ := os.ReadFile(filepath.Join(dir, "home/.ssh/authorized_keys"))
-	if got := register("deploy", false); got.Code != http.StatusOK {
-		t.Fatalf("registration without the extra key: %d %s", got.Code, got.Body)
+	if got := register("deploy", []string{}...); got.Code != http.StatusOK {
+		t.Fatalf("registration without saved keys: %d %s", got.Code, got.Body)
 	}
 	if keys, _ := os.ReadFile(filepath.Join(dir, "home/.ssh/authorized_keys")); string(keys) != string(before) {
-		t.Fatalf("authorized_keys changed without the extra key: %q", keys)
+		t.Fatalf("authorized_keys changed without selected keys: %q", keys)
 	}
-	for _, username := range []string{"admin", "operator"} {
-		if got := register(username, true); got.Code != http.StatusOK {
-			t.Fatalf("registration with the extra key: %d %s", got.Code, got.Body)
-		}
+	if got := register("nobody"); got.Code != http.StatusOK {
+		t.Fatalf("registration without the field: %d %s", got.Code, got.Body)
 	}
-	if keys, _ := os.ReadFile(filepath.Join(dir, "home/.ssh/authorized_keys")); string(keys) != string(before)+laptopKey+" me@laptop\n" {
-		t.Fatalf("authorized_keys with the extra key: %q", keys)
+	if got := register("admin", mac); got.Code != http.StatusOK {
+		t.Fatalf("registration with one key: %d %s", got.Code, got.Body)
 	}
-	if got := send(http.MethodPut, "/api/settings/ansible", row{"extra_ssh_public_key": ""}); got.Code != http.StatusOK ||
-		app.s.get(extraSSHPublicKey) != "" {
-		t.Fatalf("remove extra key: %d %s", got.Code, got.Body)
+	if got := register("operator", work, mac, work); got.Code != http.StatusOK {
+		t.Fatalf("registration with two keys: %d %s", got.Code, got.Body)
 	}
-	if got := request(http.MethodGet, "/api/settings/ansible"); !strings.Contains(got.Body.String(), `"extra_ssh_public_key":null`) {
-		t.Fatalf("settings after removal: %s", got.Body)
+	if keys, _ := os.ReadFile(filepath.Join(dir, "home/.ssh/authorized_keys")); string(keys) != string(before)+macKey+" me@laptop\n"+workKey+"\n" {
+		t.Fatalf("authorized_keys with selected keys: %q", keys)
+	}
+	if got := send(http.MethodDelete, "/api/settings/ssh-keys/"+mac, nil); got.Code != http.StatusOK {
+		t.Fatalf("delete SSH key: %d %s", got.Code, got.Body)
+	}
+	if got := send(http.MethodDelete, "/api/settings/ssh-keys/"+mac, nil); got.Code != http.StatusNotFound {
+		t.Fatalf("delete a missing SSH key: %d %s", got.Code, got.Body)
+	}
+	if got := register("removed", mac); got.Code != http.StatusConflict {
+		t.Fatalf("registration with a deleted key: %d %s", got.Code, got.Body)
+	}
+}
+
+func TestSingleExtraSSHKeyBecomesNamedKey(t *testing.T) {
+	config := testConfig(filepath.Join(t.TempDir(), "guard.db"))
+	app, err := New(config, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	app.s.set(legacyExtraSSHPublicKey, managedServerTestHostKey+" me@laptop")
+	if err := app.Close(); err != nil {
+		t.Fatal(err)
+	}
+	app, err = New(config, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = app.Close() })
+	keys := app.s.all("SELECT name,key FROM ssh_public_keys")
+	if len(keys) != 1 || keys[0]["name"] != "me@laptop" || keys[0]["key"] != managedServerTestHostKey+" me@laptop" ||
+		app.s.get(legacyExtraSSHPublicKey) != "" {
+		t.Fatalf("migrated keys: %v", keys)
 	}
 }
 

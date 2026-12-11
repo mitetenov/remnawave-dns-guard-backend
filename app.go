@@ -441,6 +441,7 @@ func (a *App) routes() {
 	a.managedServerRoutes()
 	a.ansibleSettingsRoutes()
 	a.ansibleTemplateRoutes()
+	a.sshPublicKeyRoutes()
 	a.notificationRoutes()
 	a.route("GET /api/health", "", func(w http.ResponseWriter, r *http.Request) any { return row{"ok": true} })
 	a.route("POST /api/auth/login", "origin", func(w http.ResponseWriter, r *http.Request) any {

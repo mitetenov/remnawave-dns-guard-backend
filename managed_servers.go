@@ -71,6 +71,7 @@ func (s *Store) initializeManagedServers() {
 		}
 	}
 	s.initializeAnsibleTemplates()
+	s.initializeSSHPublicKeys()
 	s.exec("DELETE FROM settings WHERE key=?", retiredAnsibleVaultVariablesKey)
 	s.exec(`UPDATE managed_servers SET run_status='failed',run_error='Работа backend прервалась',run_finished_at=? WHERE run_status='running'`, iso(time.Now()))
 }
@@ -168,8 +169,8 @@ func (a *App) managedServerRoutes() {
 			Username string `json:"username"`
 			Password string `json:"password"`
 			HostKey  string `json:"host_key"`
-			// InstallExtraKey also installs the extra public key from the Ansible settings.
-			InstallExtraKey bool `json:"install_extra_key"`
+			// SSHKeyIDs selects saved public keys to install next to the DNS Guard login key.
+			SSHKeyIDs []string `json:"ssh_key_ids"`
 		}{Username: "root"}
 		bodyObject(w, r, &data, []string{"address", "password", "host_key"})
 		address, valid := parseManagedServerAddress(data.Address)
@@ -198,13 +199,7 @@ func (a *App) managedServerRoutes() {
 			if a.s.one(lookup, address.host, address.port, username) != nil {
 				fail(http.StatusConflict, "Сервер с этим адресом и логином уже добавлен")
 			}
-			if data.InstallExtraKey {
-				key := a.s.get(extraSSHPublicKey)
-				if key == "" {
-					fail(http.StatusConflict, "Дополнительный SSH-ключ не задан в настройках Ansible")
-				}
-				extraKeys = append(extraKeys, key)
-			}
+			extraKeys = a.s.selectedSSHPublicKeys(data.SSHKeyIDs)
 			return nil
 		})
 		ctx, cancel := context.WithTimeout(r.Context(), 40*time.Second)
