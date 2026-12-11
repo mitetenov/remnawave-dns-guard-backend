@@ -19,7 +19,7 @@ const managedServerTestHostKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAA
 func TestManagedServerEnrollmentAndRoleRun(t *testing.T) {
 	dir := t.TempDir()
 	repo := filepath.Join(dir, "ansible")
-	for _, name := range []string{"ansible/roles/setup/tasks", "ansible/roles/documents", "ansible/inventory/group_vars", "ansible/files/nodes", "home/.ssh"} {
+	for _, name := range []string{"ansible/roles/setup/tasks", "ansible/roles/documents", "ansible/inventory/group_vars", "ansible/files/nodes", "ansible/secrets", "home/.ssh"} {
 		if err := os.MkdirAll(filepath.Join(dir, name), 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -33,6 +33,7 @@ func TestManagedServerEnrollmentAndRoleRun(t *testing.T) {
 	write("home/.ssh/authorized_keys", "existing-key")
 	write("identity", "private-ssh-key-for-test")
 	write("ansible/inventory/group_vars/all.yml", "role_default: common\n")
+	write("ansible/secrets/cloudflare.yml", "$ANSIBLE_VAULT;1.1;AES256\n6161\n")
 	write("ssh-keyscan", "#!/bin/sh\nprintf '%s\\n' 'host.example "+managedServerTestHostKey+"'\n")
 	write("ssh-keygen", "#!/bin/sh\nprintf '%s\\n' '"+managedServerTestHostKey+"'\n")
 	write("ssh", `#!/bin/sh
@@ -70,6 +71,9 @@ set -eu
 test -z "${SSH_ASKPASS-}"
 test -z "${APP_SECRET-}"
 cp "$PWD/vars.json" "${0%/*}/run-vars.json"
+for playbook do :; done
+case "$playbook" in */playbooks/role.yml) ;; *) exit 1 ;; esac
+test -f "${playbook%/*}/../secrets/cloudflare.yml"
 cp "$PWD/group_vars/all.yml" "${0%/*}/run-group-vars.yml"
 `)
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
@@ -77,6 +81,7 @@ cp "$PWD/group_vars/all.yml" "${0%/*}/run-group-vars.yml"
 	t.Setenv("ANSIBLE_SSH_KEY", filepath.Join(dir, "identity"))
 	t.Setenv("APP_SECRET", "must not enter the Ansible process")
 	app, request := panelTestApp(t)
+	app.s.set(ansibleVaultPasswordKey, "vault-password")
 	post := func(path string, data row) *httptest.ResponseRecorder {
 		t.Helper()
 		body, err := json.Marshal(data)
@@ -152,7 +157,7 @@ cp "$PWD/group_vars/all.yml" "${0%/*}/run-group-vars.yml"
 	if err != nil || strings.Contains(string(vars), password) || !strings.Contains(string(vars), `"ansible_become":true`) ||
 		!strings.Contains(string(vars), `"ansible_user":"ubuntu"`) || !strings.Contains(string(vars), "PreferredAuthentications=publickey") ||
 		!strings.Contains(string(vars), `"setup":{"enabled":true,"ports":[22,2222]}`) || !strings.Contains(string(vars), `"role_default":"override"`) ||
-		!strings.Contains(string(vars), filepath.Join(repo, "files", "nodes")) {
+		!strings.Contains(string(vars), filepath.Join(repo, "files", "nodes")) || !strings.Contains(string(vars), `"ssl_bootstrap_strategy":"dns_cloudflare"`) {
 		t.Fatalf("unexpected Ansible variables: %s, %v", vars, err)
 	}
 	shared, err := os.ReadFile(filepath.Join(dir, "run-group-vars.yml"))
