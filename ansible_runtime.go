@@ -31,6 +31,12 @@ func (a *ansibleRunner) createAnsibleWorkspace(ctx context.Context, knownHosts s
 	if err != nil {
 		return "", errors.New("cannot create Ansible workspace")
 	}
+	// The workspace is HOME for Ansible, and the known_hosts module writes to ~/.ssh/known_hosts
+	// by default without creating ~/.ssh. SSH itself keeps using the pinned file below.
+	if err := os.Mkdir(filepath.Join(work, ".ssh"), 0o700); err != nil {
+		_ = os.RemoveAll(work)
+		return "", errors.New("cannot create Ansible workspace")
+	}
 	if err := a.prepareLoginKey(ctx, work); err != nil {
 		_ = os.RemoveAll(work)
 		return "", err
