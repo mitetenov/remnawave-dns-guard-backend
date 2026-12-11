@@ -48,6 +48,9 @@ printf '%s\n' "$@" > "${0%/*}/run-args"
 cp "$PWD/inventory.yml" "${0%/*}/run-inventory.json"
 ls "$PWD/group_vars" > "${0%/*}/run-group-vars"
 test ! -e "$PWD/vars.json"
+# known_hosts tasks without path write to ~/.ssh/known_hosts and do not create the directory.
+test "$HOME" -ef "$PWD"
+: > "$HOME/.ssh/known_hosts"
 `)
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("ANSIBLE_REPO_DIR", repo)

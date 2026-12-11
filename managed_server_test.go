@@ -50,6 +50,8 @@ for arg do
 done
 test "$strict" = yes
 grep -Fq 'dns-guard-server ssh-ed25519' "$known_hosts"
+# A reinstalled server presents another host key.
+if [ -f "${0%/*}/server-host-key" ]; then grep -Fqx "dns-guard-server $(cat "${0%/*}/server-host-key")" "$known_hosts"; fi
 export HOME=${0%/*}/home
 case "$mode" in
  no)
@@ -82,18 +84,22 @@ cp "$PWD/group_vars/all.yml" "${0%/*}/run-group-vars.yml"
 	t.Setenv("APP_SECRET", "must not enter the Ansible process")
 	app, request := panelTestApp(t)
 	app.s.set(ansibleVaultPasswordKey, "vault-password")
-	post := func(path string, data row) *httptest.ResponseRecorder {
+	send := func(method, path string, data row) *httptest.ResponseRecorder {
 		t.Helper()
 		body, err := json.Marshal(data)
 		if err != nil {
 			t.Fatal(err)
 		}
-		r := httptest.NewRequest(http.MethodPost, path, strings.NewReader(string(body)))
+		r := httptest.NewRequest(method, path, strings.NewReader(string(body)))
 		r.Header.Set("X-Requested-With", "DNSGuard")
 		r.AddCookie(&http.Cookie{Name: "dns_guard_session", Value: "test-session"})
 		w := httptest.NewRecorder()
 		app.Handler().ServeHTTP(w, r)
 		return w
+	}
+	post := func(path string, data row) *httptest.ResponseRecorder {
+		t.Helper()
+		return send(http.MethodPost, path, data)
 	}
 	key := post("/api/servers/host-key", row{"address": "HOST.example:2222"})
 	if key.Code != http.StatusOK || !strings.Contains(key.Body.String(), managedServerFingerprint(managedServerTestHostKey)) {
@@ -130,6 +136,37 @@ cp "$PWD/group_vars/all.yml" "${0%/*}/run-group-vars.yml"
 	}
 	assertRoles("new_role", "setup")
 	id := str(server["id"])
+	storedHostKey := func() string {
+		t.Helper()
+		return str(app.s.one("SELECT host_key FROM managed_servers WHERE id=?", id)["host_key"])
+	}
+	const reinstalledHostKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB"
+	write("server-host-key", reinstalledHostKey)
+	resetHostKey := func(path, hostKey string) *httptest.ResponseRecorder {
+		t.Helper()
+		return send(http.MethodPut, path, row{"host_key": hostKey})
+	}
+	if got := resetHostKey("/api/servers/"+id+"/host-key", "ssh-ed25519 not-a-key"); got.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("invalid host key reset: %d %s", got.Code, got.Body)
+	}
+	if got := resetHostKey("/api/servers/missing/host-key", reinstalledHostKey); got.Code != http.StatusNotFound {
+		t.Fatalf("host key reset of an unknown server: %d %s", got.Code, got.Body)
+	}
+	if got := resetHostKey("/api/servers/"+id+"/host-key", managedServerTestHostKey); got.Code != http.StatusBadGateway ||
+		storedHostKey() != managedServerTestHostKey {
+		t.Fatalf("host key reset with a key the server does not present: %d %s", got.Code, got.Body)
+	}
+	app.s.exec("UPDATE managed_servers SET run_status='running' WHERE id=?", id)
+	if got := resetHostKey("/api/servers/"+id+"/host-key", reinstalledHostKey); got.Code != http.StatusConflict ||
+		storedHostKey() != managedServerTestHostKey {
+		t.Fatalf("host key reset during a run: %d %s", got.Code, got.Body)
+	}
+	app.s.exec("UPDATE managed_servers SET run_status=NULL WHERE id=?", id)
+	if got := resetHostKey("/api/servers/"+id+"/host-key", reinstalledHostKey); got.Code != http.StatusOK ||
+		!strings.Contains(got.Body.String(), `"id":"`+id+`"`) || strings.Contains(got.Body.String(), "host_key") ||
+		storedHostKey() != reinstalledHostKey {
+		t.Fatalf("host key reset: %d %s", got.Code, got.Body)
+	}
 	if got := post("/api/servers/"+id+"/ansible", row{"role": "../setup"}); got.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("invalid role: %d %s", got.Code, got.Body)
 	}

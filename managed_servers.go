@@ -122,6 +122,46 @@ func (a *App) managedServerRoutes() {
 		}
 		return row{"key": key, "fingerprint": managedServerFingerprint(key)}
 	})
+	a.route("PUT /api/servers/{id}/host-key", "ui", func(w http.ResponseWriter, r *http.Request) any {
+		var data struct {
+			HostKey string `json:"host_key"`
+		}
+		bodyObject(w, r, &data, []string{"host_key"})
+		hostKey, valid := cleanSSHPublicKey(data.HostKey)
+		if !valid {
+			invalid("host_key")
+		}
+		id := r.PathValue("id")
+		lock := "host-key:" + id
+		if _, running := a.serverRegistrations.LoadOrStore(lock, true); running {
+			fail(http.StatusConflict, "Ключ хоста этого сервера уже обновляется")
+		}
+		defer a.serverRegistrations.Delete(lock)
+		var server row
+		a.withStore(func() any {
+			server = a.s.one("SELECT host,port,username,run_status FROM managed_servers WHERE id=?", id)
+			if server == nil {
+				fail(http.StatusNotFound, "сервер не найден")
+			}
+			if str(server["run_status"]) == "running" {
+				fail(http.StatusConflict, "на этом сервере уже выполняется Ansible")
+			}
+			return nil
+		})
+		ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+		defer cancel()
+		address := managedServerAddress{str(server["host"]), int(num(server["port"]))}
+		if err := verifyManagedServerHostKey(ctx, a.s, address, str(server["username"]), hostKey); err != nil {
+			fail(http.StatusBadGateway, err.Error())
+		}
+		return a.withStore(func() any {
+			// A run that started during the check keeps the key it was started with.
+			if changed, _ := a.s.exec(`UPDATE managed_servers SET host_key=? WHERE id=? AND (run_status IS NULL OR run_status<>'running')`, hostKey, id).RowsAffected(); changed == 0 {
+				fail(http.StatusConflict, "на этом сервере уже выполняется Ansible")
+			}
+			return a.s.one("SELECT "+managedServerPublicColumns+" FROM managed_servers WHERE id=?", id)
+		})
+	})
 	a.route("POST /api/servers", "ui", func(w http.ResponseWriter, r *http.Request) any {
 		data := struct {
 			Address  string `json:"address"`

@@ -86,14 +86,34 @@ func registerManagedServerSSH(ctx context.Context, store *Store, address managed
 	if err != nil {
 		return errors.New("не удалось установить SSH-ключ. Проверьте данные для входа и отпечаток SSH-хоста")
 	}
-	keyArgs := append(pinnedSSHOptions(knownHosts, managedServerHostAlias, 1, "yes", ""), base...)
-	keyArgs = append(keyArgs, "-i", identity.sshKey, "-o", "PreferredAuthentications=publickey", "--", address.host, "true")
-	verify := ansibleCommand(ctx, "ssh", keyArgs...)
-	verify.Env = []string{"PATH=" + os.Getenv("PATH"), "LC_ALL=C"}
-	if err := verify.Run(); err != nil {
+	if err := managedServerKeyLogin(ctx, work, address, username); err != nil {
 		return errors.New("ключ записан, но сервер отклонил проверочный SSH-вход по ключу")
 	}
 	return nil
+}
+
+// verifyManagedServerHostKey checks a replacement host key with a fresh public-key login
+// that trusts only that key, before it replaces the pinned one.
+func verifyManagedServerHostKey(ctx context.Context, store *Store, address managedServerAddress, username, hostKey string) error {
+	work, err := newManagedServerAnsible(store).createAnsibleWorkspace(ctx, managedServerHostAlias+" "+hostKey+"\n")
+	if err != nil {
+		return errors.New("не удалось подготовить SSH-ключ Ansible")
+	}
+	defer os.RemoveAll(work)
+	if err := managedServerKeyLogin(ctx, work, address, username); err != nil {
+		return errors.New("не удалось войти по SSH-ключу с новым ключом хоста. Проверьте отпечаток и доступ к серверу")
+	}
+	return nil
+}
+
+// managedServerKeyLogin runs `true` over SSH with the workspace login key and pinned host key.
+func managedServerKeyLogin(ctx context.Context, work string, address managedServerAddress, username string) error {
+	args := append(pinnedSSHOptions(filepath.Join(work, "known_hosts"), managedServerHostAlias, 1, "yes", ""),
+		"-T", "-p", strconv.Itoa(address.port), "-l", username, "-o", "ConnectTimeout=8", "-o", "ClearAllForwardings=yes",
+		"-i", filepath.Join(work, "login_key"), "-o", "PreferredAuthentications=publickey", "--", address.host, "true")
+	cmd := ansibleCommand(ctx, "ssh", args...)
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "LC_ALL=C"}
+	return cmd.Run()
 }
 
 func managedServerAskpass(ctx context.Context, work, password string) ([]string, func(), error) {
