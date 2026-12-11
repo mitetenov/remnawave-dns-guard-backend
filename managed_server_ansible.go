@@ -220,28 +220,37 @@ func runManagedServerAnsible(ctx context.Context, runner *ansibleRunner, server 
 		"ansible_become_flags": "-H -n", "ansible_become_password": "",
 		"stack_files_playbook_dir": filepath.Join(runner.repoDir, "files"),
 	}
+	// Defaults yield to the run variables, unlike hostVars.
+	defaults := row{}
 	if vault.variables != "" {
-		tokens, err := runner.readAlloyVault(ctx, work, vault.variables)
+		tokens, err := runner.readAnsibleVault(ctx, work, vault.variables)
 		if err != nil {
 			return err
 		}
 		for name, value := range tokens {
 			hostVars[name] = value
 		}
+		if tokens[cloudflareVaultKey] != "" {
+			// DNS-01 does not depend on where the domain's A record points.
+			defaults["ssl_bootstrap_strategy"] = "dns_cloudflare"
+		}
 	}
 	files := map[string]any{}
 	var playbook string
 	if plan.role != "" {
 		// A single role runs with extra vars, so the values beat role and group defaults.
-		maps.Copy(hostVars, plan.vars)
+		vars := maps.Clone(defaults)
+		maps.Copy(vars, hostVars)
+		maps.Copy(vars, plan.vars)
 		files["inventory.yml"] = row{"all": row{"hosts": row{managedServerHostAlias: row{}}}}
-		files["vars.json"] = hostVars
+		files["vars.json"] = vars
 		files["role.yml"] = []row{{"name": "DNS Guard", "hosts": managedServerHostAlias, "roles": []row{{"role": plan.role}}}}
 		playbook = filepath.Join(work, "role.yml")
 	} else {
 		// A playbook gets the values as inventory host vars, like host_vars/<host>.yml: they override
 		// group_vars, while the playbook's own set_fact calls (such as SSH port switching) still apply.
 		vars := row{"node_initial_ssh_port": num(server["port"])}
+		maps.Copy(vars, defaults)
 		maps.Copy(vars, plan.vars)
 		maps.Copy(vars, hostVars)
 		host := row{managedServerHostAlias: vars}
