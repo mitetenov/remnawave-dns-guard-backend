@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -22,12 +23,17 @@ const (
 	grafanaSharedKey         = "common_alloy_grafana_token"
 	grafanaPrometheusKey     = "grafana_cloud_prometheus_token"
 	grafanaLokiKey           = "grafana_cloud_loki_token"
+	// Name used by the ssl role, so one Vault file serves both the repository and DNS Guard.
+	cloudflareVaultKey = "ssl_certbot_cloudflare_api_token"
 )
+
+// ansibleVaultKeys lists the values DNS Guard reads from the decrypted Vault file.
+var ansibleVaultKeys = []string{grafanaSharedKey, grafanaPrometheusKey, grafanaLokiKey, cloudflareVaultKey}
 
 var (
 	ansibleVaultHeader  = regexp.MustCompile(`^\$ANSIBLE_VAULT;(1\.1;AES256|1\.2;AES256;[^;\r\n\x00]+)$`)
 	ansibleVaultPayload = regexp.MustCompile(`^[0-9a-fA-F\r\n]+$`)
-	grafanaToken        = regexp.MustCompile(`^[A-Za-z0-9_.+/=-]+$`)
+	vaultToken          = regexp.MustCompile(`^[A-Za-z0-9_.+/=-]+$`)
 )
 
 type ansibleVaultSettings struct {
@@ -64,8 +70,8 @@ func (a *ansibleRunner) withVaultPassword(work, password string) (*ansibleRunner
 	return &runner, nil
 }
 
-func (a *ansibleRunner) readAlloyVault(ctx context.Context, work, encrypted string) (map[string]string, error) {
-	file := filepath.Join(work, "grafana.vault")
+func (a *ansibleRunner) readAnsibleVault(ctx context.Context, work, encrypted string) (map[string]string, error) {
+	file := filepath.Join(work, "variables.vault")
 	if err := os.WriteFile(file, []byte(encrypted), 0o600); err != nil {
 		return nil, errors.New("cannot prepare Ansible Vault variables")
 	}
@@ -76,50 +82,67 @@ func (a *ansibleRunner) readAlloyVault(ctx context.Context, work, encrypted stri
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		return nil, errors.New("не удалось расшифровать Vault-файл Grafana. Проверьте файл и пароль в настройках Ansible")
+		return nil, errors.New("не удалось расшифровать Vault-файл Ansible. Проверьте файл и пароль в настройках Ansible")
 	}
-	return parseAlloyVault(plain)
+	return parseAnsibleVault(plain)
 }
 
-func parseAlloyVault(plain []byte) (map[string]string, error) {
-	formatError := errors.New("в расшифрованном Vault-файле Grafana укажите общий токен common_alloy_grafana_token или оба токена grafana_cloud_prometheus_token и grafana_cloud_loki_token. Допустимые форматы YAML, JSON и строки ключ=значение")
-	var jsonTokens struct {
-		Shared     string `json:"common_alloy_grafana_token"`
-		Prometheus string `json:"grafana_cloud_prometheus_token"`
-		Loki       string `json:"grafana_cloud_loki_token"`
+// parseAnsibleVault returns the Grafana tokens, which are required, and the Cloudflare
+// API token when the file has one.
+func parseAnsibleVault(plain []byte) (map[string]string, error) {
+	formatError := errors.New("в расшифрованном Vault-файле Ansible укажите общий токен common_alloy_grafana_token или оба токена grafana_cloud_prometheus_token и grafana_cloud_loki_token. Допустимые форматы YAML, JSON и строки ключ=значение")
+	tokens := parseAnsibleVaultJSON(plain)
+	if tokens == nil {
+		tokens = parseAnsibleVaultYAML(plain)
 	}
-	jsonErr := json.Unmarshal(plain, &jsonTokens)
-	tokens := map[string]string{
-		grafanaSharedKey:     jsonTokens.Shared,
-		grafanaPrometheusKey: jsonTokens.Prometheus,
-		grafanaLokiKey:       jsonTokens.Loki,
-	}
-	if jsonErr != nil {
-		tokens = parseAlloyVaultYAML(plain)
-		if tokens == nil {
-			tokens = parseAlloyVaultAssignments(plain)
-		}
+	if tokens == nil {
+		tokens = parseAnsibleVaultAssignments(plain)
 	}
 	prometheus, loki := tokens[grafanaPrometheusKey], tokens[grafanaLokiKey]
 	if prometheus == "" && loki == "" {
 		prometheus, loki = tokens[grafanaSharedKey], tokens[grafanaSharedKey]
 	}
 	for _, token := range []string{prometheus, loki} {
-		if len(token) > 4096 || !grafanaToken.MatchString(token) {
+		if !validVaultToken(token) {
 			return nil, formatError
 		}
 	}
-	return map[string]string{grafanaPrometheusKey: prometheus, grafanaLokiKey: loki}, nil
+	result := map[string]string{grafanaPrometheusKey: prometheus, grafanaLokiKey: loki}
+	if cloudflare := tokens[cloudflareVaultKey]; cloudflare != "" {
+		if !validVaultToken(cloudflare) {
+			return nil, errors.New("значение ssl_certbot_cloudflare_api_token в Vault-файле Ansible не похоже на токен Cloudflare API")
+		}
+		result[cloudflareVaultKey] = cloudflare
+	}
+	return result, nil
 }
 
-func parseAlloyVaultYAML(plain []byte) map[string]string {
+func validVaultToken(token string) bool {
+	return len(token) <= 4096 && vaultToken.MatchString(token)
+}
+
+func parseAnsibleVaultJSON(plain []byte) map[string]string {
+	var values map[string]any
+	if json.Unmarshal(plain, &values) != nil {
+		return nil
+	}
+	tokens := make(map[string]string, len(ansibleVaultKeys))
+	for _, key := range ansibleVaultKeys {
+		if value, ok := values[key].(string); ok {
+			tokens[key] = value
+		}
+	}
+	return tokens
+}
+
+func parseAnsibleVaultYAML(plain []byte) map[string]string {
 	var values map[string]yaml.Node
 	decoder := yaml.NewDecoder(bytes.NewReader(plain))
 	if decoder.Decode(&values) != nil || decoder.Decode(&yaml.Node{}) != io.EOF {
 		return nil
 	}
-	tokens := make(map[string]string, 3)
-	for _, key := range []string{grafanaSharedKey, grafanaPrometheusKey, grafanaLokiKey} {
+	tokens := make(map[string]string, len(ansibleVaultKeys))
+	for _, key := range ansibleVaultKeys {
 		value, exists := values[key]
 		if !exists {
 			continue
@@ -135,8 +158,8 @@ func parseAlloyVaultYAML(plain []byte) map[string]string {
 	return tokens
 }
 
-func parseAlloyVaultAssignments(plain []byte) map[string]string {
-	tokens := make(map[string]string, 3)
+func parseAnsibleVaultAssignments(plain []byte) map[string]string {
+	tokens := make(map[string]string, len(ansibleVaultKeys))
 	for rawLine := range strings.SplitSeq(string(plain), "\n") {
 		line := strings.TrimSpace(rawLine)
 		if line == "" || strings.HasPrefix(line, "#") {
@@ -144,7 +167,7 @@ func parseAlloyVaultAssignments(plain []byte) map[string]string {
 		}
 		key, value, ok := strings.Cut(line, "=")
 		key = strings.TrimSpace(key)
-		if !ok || (key != grafanaSharedKey && key != grafanaPrometheusKey && key != grafanaLokiKey) {
+		if !ok || !slices.Contains(ansibleVaultKeys, key) {
 			return nil
 		}
 		if _, exists := tokens[key]; exists {
