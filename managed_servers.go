@@ -163,6 +163,26 @@ func (a *App) managedServerRoutes() {
 			return a.s.one("SELECT "+managedServerPublicColumns+" FROM managed_servers WHERE id=?", id)
 		})
 	})
+	// Deleting a server also drops its pinned SSH host key: the known_hosts files of SSH and
+	// Ansible are written from this row into the temporary workspace of each connection.
+	a.route("DELETE /api/servers/{id}", "ui", func(w http.ResponseWriter, r *http.Request) any {
+		id := r.PathValue("id")
+		lock := "host-key:" + id
+		if _, running := a.serverRegistrations.LoadOrStore(lock, true); running {
+			fail(http.StatusConflict, "Ключ хоста этого сервера сейчас обновляется")
+		}
+		defer a.serverRegistrations.Delete(lock)
+		return a.withStore(func() any {
+			deleted, _ := a.s.exec(`DELETE FROM managed_servers WHERE id=? AND (run_status IS NULL OR run_status<>'running')`, id).RowsAffected()
+			if deleted == 0 {
+				if a.s.one("SELECT id FROM managed_servers WHERE id=?", id) == nil {
+					fail(http.StatusNotFound, "сервер не найден")
+				}
+				fail(http.StatusConflict, "на этом сервере выполняется Ansible")
+			}
+			return row{"ok": true}
+		})
+	})
 	a.route("POST /api/servers", "ui", func(w http.ResponseWriter, r *http.Request) any {
 		data := struct {
 			Address  string `json:"address"`
