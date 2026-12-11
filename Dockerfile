@@ -16,7 +16,7 @@ RUN --mount=type=cache,id=guard-backend-go-build,target=/root/.cache/go-build \
     && chmod 700 /out/data \
     && chmod 1777 /out/tmp
 
-FROM --platform=$BUILDPLATFORM alpine:3.24 AS ansible
+FROM --platform=$BUILDPLATFORM alpine:3.25 AS ansible
 ARG ANSIBLE_REVISION=0f1031f73e700f5b05edbdfe378cdb0682295acf
 RUN apk add --no-cache ansible-core ca-certificates git
 COPY docker/public_group_vars.py /usr/local/lib/dns-guard/public_group_vars.py
@@ -66,7 +66,7 @@ RUN set -eu; \
     done; \
     rm -f /tmp/role-inventory /tmp/role.yml
 
-FROM alpine:3.24
+FROM alpine:3.25
 # Ansible keeps temporary files of tasks delegated to localhost in the user's passwd home,
 # not in HOME, so the runtime user needs a writable home directory.
 RUN apk add --no-cache ansible-core ca-certificates openssh-client-default openssh-keygen \
