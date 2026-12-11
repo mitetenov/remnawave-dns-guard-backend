@@ -215,12 +215,12 @@ test ! -e "$PWD/vars.json"
 			t.Fatalf("inventory host variable %s = %#v, want %#v (%s)", name, host[name], value, raw)
 		}
 	}
-	if _, set := host["ssl_bootstrap_strategy"]; set {
-		t.Fatalf("DNS-01 was selected without a Cloudflare token: %s", raw)
+	for _, name := range []string{"ssl_bootstrap_strategy", "ssl_certbot_cloudflare_api_token", "grafana_cloud_prometheus_token", "grafana_cloud_loki_token"} {
+		if _, set := host[name]; set {
+			t.Fatalf("DNS Guard set %s instead of leaving it to the repository: %s", name, raw)
+		}
 	}
 
-	write("ansible-vault", "#!/bin/sh\nset -eu\ntest \"$1\" = view\nprintf 'common_alloy_grafana_token: glc_test\\nssl_certbot_cloudflare_api_token: cf_test_token\\n'\n")
-	app.s.set(ansibleVaultVariablesKey, "$ANSIBLE_VAULT;1.1;AES256\n6161\n")
 	if got := send(http.MethodPost, "/api/servers/node/ansible", row{"playbook": "everything.yaml", "variables": "node_initial_ssh_port: 22\n"}); got.Code != http.StatusOK ||
 		!strings.Contains(got.Body.String(), `"inventory_group":null`) || !strings.Contains(got.Body.String(), `"template_name":null`) {
 		t.Fatalf("start playbook without a group: %d %s", got.Code, got.Body)
@@ -241,11 +241,6 @@ test ! -e "$PWD/vars.json"
 	if err != nil || json.Unmarshal(raw, &ungrouped) != nil || ungrouped.All.Hosts[managedServerHostAlias]["node_initial_ssh_port"] != float64(22) {
 		t.Fatalf("ungrouped inventory: %s, %v", raw, err)
 	}
-	vaultHost := ungrouped.All.Hosts[managedServerHostAlias]
-	if vaultHost["ssl_certbot_cloudflare_api_token"] != "cf_test_token" || vaultHost["ssl_bootstrap_strategy"] != "dns_cloudflare" ||
-		vaultHost["grafana_cloud_loki_token"] != "glc_test" {
-		t.Fatalf("the Cloudflare token from Vault did not enable DNS-01: %s", raw)
-	}
 
 	if got := send(http.MethodPost, "/api/servers/node/ansible", row{"playbook": "everything.yaml", "variables": "ssl_bootstrap_strategy: webroot\n"}); got.Code != http.StatusOK {
 		t.Fatalf("start playbook with webroot: %d %s", got.Code, got.Body)
@@ -259,8 +254,7 @@ test ! -e "$PWD/vars.json"
 	}
 	raw, err = os.ReadFile(filepath.Join(dir, "run-inventory.json"))
 	ungrouped.All.Hosts = nil
-	if err != nil || json.Unmarshal(raw, &ungrouped) != nil || ungrouped.All.Hosts[managedServerHostAlias]["ssl_bootstrap_strategy"] != "webroot" ||
-		ungrouped.All.Hosts[managedServerHostAlias]["ssl_certbot_cloudflare_api_token"] != "cf_test_token" {
-		t.Fatalf("run variables did not override the DNS-01 default: %s, %v", raw, err)
+	if err != nil || json.Unmarshal(raw, &ungrouped) != nil || ungrouped.All.Hosts[managedServerHostAlias]["ssl_bootstrap_strategy"] != "webroot" {
+		t.Fatalf("run variables did not reach the inventory: %s, %v", raw, err)
 	}
 }
