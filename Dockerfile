@@ -80,9 +80,11 @@ RUN set -eu; \
     rm -f /tmp/role-inventory /tmp/role.yml
 
 FROM alpine:3.24
+# Ansible keeps temporary files of tasks delegated to localhost in the user's passwd home,
+# not in HOME, so the runtime user needs a writable home directory.
 RUN apk add --no-cache ansible-core ca-certificates openssh-client-default openssh-keygen \
     && addgroup -S -g 10001 guard \
-    && adduser -S -D -H -u 10001 -G guard guard
+    && adduser -S -D -h /home/guard -u 10001 -G guard guard
 COPY --link --from=build --chown=10001:10001 --chmod=0700 /out/data /data
 COPY --link --from=build --chmod=1777 /out/tmp /tmp
 COPY --link --from=ansible /opt/dns-guard/ansible /opt/dns-guard/ansible

@@ -132,6 +132,14 @@ jobs:
               test -s /data/roundtrip.db
             '
 
+      - name: Run a local Ansible task in the runtime image
+        run: |
+          # Playbook tasks delegated to localhost create their temporary files in the user's home.
+          docker run --rm --network none --entrypoint /bin/sh dns-guard-backend:ci -eu -c '
+            work=$(mktemp -d /tmp/dns-guard-ansible-XXXXXX)
+            HOME="$work" ANSIBLE_LOCAL_TEMP="$work/ansible-tmp" ansible localhost -m ansible.builtin.ping
+          '
+
   publish:
     timeout-minutes: 15
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
