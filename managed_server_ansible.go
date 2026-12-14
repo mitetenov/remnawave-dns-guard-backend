@@ -219,11 +219,16 @@ func runManagedServerAnsible(ctx context.Context, runner *ansibleRunner, server 
 		"ansible_become_flags": "-H -n", "ansible_become_password": "",
 		"stack_files_playbook_dir": filepath.Join(runner.repoDir, "files"),
 	}
+	// Every managed server has the same inventory name, which the dns_guard_agent role takes as
+	// its AGENT_ID by default. Agents on different servers would then share one ID, so the ID
+	// defaults to the server address instead; a template or the run can still set its own.
+	defaults := row{"dns_guard_agent_id": managedServerAgentID(str(server["host"]))}
 	files := map[string]any{}
 	var playbook string
 	if plan.role != "" {
 		// A single role runs with extra vars, so the values beat role and group defaults.
-		vars := maps.Clone(hostVars)
+		vars := maps.Clone(defaults)
+		maps.Copy(vars, hostVars)
 		maps.Copy(vars, plan.vars)
 		files["inventory.yml"] = row{"all": row{"hosts": row{managedServerHostAlias: row{}}}}
 		files["vars.json"] = vars
@@ -237,6 +242,7 @@ func runManagedServerAnsible(ctx context.Context, runner *ansibleRunner, server 
 		// A playbook gets the values as inventory host vars, like host_vars/<host>.yml: they override
 		// group_vars, while the playbook's own set_fact calls (such as SSH port switching) still apply.
 		vars := row{"node_initial_ssh_port": num(server["port"])}
+		maps.Copy(vars, defaults)
 		maps.Copy(vars, plan.vars)
 		maps.Copy(vars, hostVars)
 		host := row{managedServerHostAlias: vars}

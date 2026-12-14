@@ -212,7 +212,7 @@ test "$HOME" -ef "$PWD"
 	for name, value := range map[string]any{
 		"nginx_node_domain": "fi.example.com", "stack_node_secret_key": secret, "nodes_warp_native": true, "extra": float64(1),
 		"ansible_host": "203.0.113.7", "ansible_port": float64(2200), "ansible_user": "root", "node_initial_ssh_port": float64(2200),
-		"stack_files_playbook_dir": filepath.Join(repo, "files"),
+		"stack_files_playbook_dir": filepath.Join(repo, "files"), "dns_guard_agent_id": "203.0.113.7",
 	} {
 		if !reflect.DeepEqual(host[name], value) {
 			t.Fatalf("inventory host variable %s = %#v, want %#v (%s)", name, host[name], value, raw)
@@ -245,7 +245,7 @@ test "$HOME" -ef "$PWD"
 		t.Fatalf("ungrouped inventory: %s, %v", raw, err)
 	}
 
-	if got := send(http.MethodPost, "/api/servers/node/ansible", row{"playbook": "everything.yaml", "variables": "ssl_bootstrap_strategy: webroot\n"}); got.Code != http.StatusOK {
+	if got := send(http.MethodPost, "/api/servers/node/ansible", row{"playbook": "everything.yaml", "variables": "ssl_bootstrap_strategy: webroot\ndns_guard_agent_id: br00-sweden\n"}); got.Code != http.StatusOK {
 		t.Fatalf("start playbook with webroot: %d %s", got.Code, got.Body)
 	}
 	deadline = time.Now().Add(5 * time.Second)
@@ -257,7 +257,22 @@ test "$HOME" -ef "$PWD"
 	}
 	raw, err = os.ReadFile(filepath.Join(dir, "run-inventory.json"))
 	ungrouped.All.Hosts = nil
-	if err != nil || json.Unmarshal(raw, &ungrouped) != nil || ungrouped.All.Hosts[managedServerHostAlias]["ssl_bootstrap_strategy"] != "webroot" {
+	if err != nil || json.Unmarshal(raw, &ungrouped) != nil || ungrouped.All.Hosts[managedServerHostAlias]["ssl_bootstrap_strategy"] != "webroot" ||
+		ungrouped.All.Hosts[managedServerHostAlias]["dns_guard_agent_id"] != "br00-sweden" {
 		t.Fatalf("run variables did not reach the inventory: %s, %v", raw, err)
+	}
+}
+
+func TestManagedServerAgentIDFromAddress(t *testing.T) {
+	for host, want := range map[string]string{
+		"203.0.113.7":            "203.0.113.7",
+		"bridge.example.com":     "bridge.example.com",
+		"2001:db8::1":            "2001-db8--1",
+		strings.Repeat("a", 120): strings.Repeat("a", 100),
+	} {
+		got := managedServerAgentID(host)
+		if got != want || !agentPattern.MatchString(got) {
+			t.Fatalf("managedServerAgentID(%q) = %q, want %q", host, got, want)
+		}
 	}
 }
