@@ -12,6 +12,16 @@ import (
 
 const managedServerHostAlias = "dns-guard-server"
 
+// managedServerAgentID turns a managed server address into a DNS Guard agent ID: the colons
+// of an IPv6 address become dashes, because an agent ID allows only letters, digits, "_", "." and "-".
+func managedServerAgentID(host string) string {
+	id := strings.ReplaceAll(host, ":", "-")
+	if len(id) > 100 {
+		id = id[:100]
+	}
+	return id
+}
+
 type managedServerAddress struct {
 	host string
 	port int
