@@ -1,6 +1,10 @@
 package guard
 
-import "net/http"
+import (
+	"net/http"
+	"net/netip"
+	"sort"
+)
 
 const maxBridgeJobs = 4
 
@@ -38,6 +42,61 @@ func (s *Store) initializeBridges() {
  WHEN NEW.last_seen-OLD.last_seen>90 OR NEW.healthy IS NOT OLD.healthy OR
  NEW.direct_enabled IS NOT OLD.direct_enabled OR NEW.version IS NOT OLD.version
  BEGIN DELETE FROM bridge_probes WHERE leg='direct_node' AND agent_id=NEW.id; END;`)
+	existing := map[string]bool{}
+	for _, column := range s.all("PRAGMA table_info(bridge_observers)") {
+		existing[str(column["name"])] = true
+	}
+	if !existing["address"] {
+		s.exec("ALTER TABLE bridge_observers ADD COLUMN address TEXT")
+	}
+}
+
+// bridgeAgentAddress is the address a bridge agent polls from. The bundled nginx replaces
+// X-Real-IP with the connecting address, so it names the machine the agent runs on.
+func bridgeAgentAddress(r *http.Request) any {
+	ip, err := netip.ParseAddr(loginClient(r))
+	if err != nil || ip.Zone() != "" {
+		return nil
+	}
+	return ip.Unmap().String()
+}
+
+// bridgeAgentViews lists the bridge agents the UI can assign to a target: those that have
+// polled and those already assigned. A managed server whose agent ID matches gives its
+// configured address, which beats the polling address behind a proxy or NAT.
+func (s *Store) bridgeAgentViews() []row {
+	now := nowSeconds()
+	managed := map[string]string{}
+	for _, server := range s.all("SELECT host FROM managed_servers ORDER BY created_at,id") {
+		host := str(server["host"])
+		if id := managedServerAgentID(host); managed[id] == "" {
+			managed[id] = host
+		}
+	}
+	address := func(id string, observed any) any {
+		if host := managed[id]; host != "" {
+			return host
+		}
+		return observed
+	}
+	views := map[string]row{}
+	for _, observer := range s.all("SELECT id,last_seen,healthy,address FROM bridge_observers") {
+		id := str(observer["id"])
+		online := now-num(observer["last_seen"]) <= controlFreshSeconds
+		views[id] = row{"id": id, "address": address(id, observer["address"]), "online": online,
+			"healthy": online && truth(observer["healthy"]), "last_seen": iso(fromSeconds(num(observer["last_seen"])))}
+	}
+	for _, cfg := range s.all("SELECT DISTINCT agent_id FROM bridge_configs") {
+		if id := str(cfg["agent_id"]); views[id] == nil {
+			views[id] = row{"id": id, "address": address(id, nil), "online": false, "healthy": false, "last_seen": nil}
+		}
+	}
+	out := make([]row, 0, len(views))
+	for _, view := range views {
+		out = append(out, view)
+	}
+	sort.Slice(out, func(i, j int) bool { return str(out[i]["id"]) < str(out[j]["id"]) })
+	return out
 }
 
 // Diagnostics have their own leases and observations. Neither participant in
@@ -87,6 +146,9 @@ func (s *Store) bridgeJobs(primaryLeg, agentID string, now float64, includeDirec
 }
 
 func (a *App) bridgeRoutes() {
+	a.route("GET /api/bridge/agents", "ui", func(w http.ResponseWriter, r *http.Request) any {
+		return a.withStore(func() any { return a.s.bridgeAgentViews() })
+	})
 	a.route("PUT /api/targets/{id}/bridge", "ui", func(w http.ResponseWriter, r *http.Request) any {
 		var cfg bridgeConfig
 		bodyObject(w, r, &cfg, []string{"agent_id", "server_ip", "server_port", "ingress_port", "transport"})
@@ -125,6 +187,7 @@ func (a *App) bridgeRoutes() {
 		if !agentPattern.MatchString(poll.AgentID) || !textLength(poll.AgentID, 1, 100) {
 			invalid("agent_id")
 		}
+		address := bridgeAgentAddress(r)
 		return a.withStore(func() any {
 			now := nowSeconds()
 			jobs := []row{}
@@ -133,7 +196,8 @@ func (a *App) bridgeRoutes() {
 				if old != nil && (!poll.Healthy || now-num(old["last_seen"]) > controlFreshSeconds) {
 					a.s.exec("DELETE FROM bridge_probes WHERE leg='upstream' AND agent_id=?", poll.AgentID)
 				}
-				a.s.exec("INSERT INTO bridge_observers(id,last_seen,healthy) VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET last_seen=excluded.last_seen,healthy=excluded.healthy", poll.AgentID, now, poll.Healthy)
+				a.s.exec(`INSERT INTO bridge_observers(id,last_seen,healthy,address) VALUES (?,?,?,?)
+ ON CONFLICT(id) DO UPDATE SET last_seen=excluded.last_seen,healthy=excluded.healthy,address=excluded.address`, poll.AgentID, now, poll.Healthy, address)
 				if poll.Healthy {
 					jobs = a.s.bridgeJobs("upstream", poll.AgentID, now, false)
 				}

@@ -190,3 +190,54 @@ func TestBridgePathIsIndependentFromDNS(t *testing.T) {
 		t.Fatal("configuration survived removal")
 	}
 }
+
+// The bridge form offers polled and assigned bridge agents with the address of their machine.
+func TestBridgeAgentsListPollingAddress(t *testing.T) {
+	a, _ := panelTestApp(t)
+	call := func(method, path, realIP string, payload any) any {
+		t.Helper()
+		body, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := httptest.NewRequest(method, path, bytes.NewReader(body))
+		r.Header.Set("Authorization", "Bearer "+a.config.AgentToken)
+		r.AddCookie(&http.Cookie{Name: "dns_guard_session", Value: "test-session"})
+		r.Header.Set("X-Requested-With", "DNSGuard")
+		if realIP != "" {
+			r.Header.Set("X-Real-IP", realIP)
+		}
+		w := httptest.NewRecorder()
+		a.Handler().ServeHTTP(w, r)
+		var result any
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &result) != nil {
+			t.Fatalf("%s returned %d %s", path, w.Code, w.Body)
+		}
+		return result
+	}
+	s := a.s
+	s.exec("INSERT INTO pools(id,interval_seconds,failure_threshold,recovery_threshold,automation_enabled) VALUES('p',60,1,1,1)")
+	s.exec("INSERT INTO targets(id,pool_id,ip) VALUES('t','p','1.1.1.1')")
+	call("PUT", "/api/targets/t/bridge", "", bridgeConfig{"assigned", "8.8.8.8", 443, 443, "tcp"})
+	call("POST", "/api/bridge/poll", "203.0.113.7", row{"agent_id": "edge", "control_ok": true})
+	call("POST", "/api/bridge/poll", "::ffff:198.51.100.4", row{"agent_id": "198.51.100.9", "control_ok": false})
+	s.exec("INSERT INTO managed_servers(id,host,port,username,host_key,created_at) VALUES('m','198.51.100.9',22,'root','k','2026-01-01')")
+	agents := call("GET", "/api/bridge/agents", "", nil).([]any)
+	want := []struct {
+		id, address     any
+		online, healthy bool
+	}{{"198.51.100.9", "198.51.100.9", true, false}, {"assigned", nil, false, false}, {"edge", "203.0.113.7", true, true}}
+	if len(agents) != len(want) {
+		t.Fatalf("unexpected bridge agents %v", agents)
+	}
+	for i, w := range want {
+		got := agents[i].(map[string]any)
+		if got["id"] != w.id || got["address"] != w.address || got["online"] != w.online || got["healthy"] != w.healthy {
+			t.Fatalf("bridge agent %d = %v", i, got)
+		}
+	}
+	call("POST", "/api/bridge/poll", "203.0.113.8", row{"agent_id": "edge", "control_ok": true})
+	if got := call("GET", "/api/bridge/agents", "", nil).([]any)[2].(map[string]any)["address"]; got != "203.0.113.8" {
+		t.Fatalf("polling address was not refreshed: %v", got)
+	}
+}
