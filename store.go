@@ -253,6 +253,7 @@ func (s *Store) initialize(c Config) (err error) {
 	s.initializeBridges()
 	s.retireHostingAutomation()
 	s.initializeManagedServers()
+	s.backfillBridgeAddresses()
 	revision := authRevision(c)
 	previous := s.one("SELECT value FROM settings WHERE key='auth_revision'")
 	if previous == nil || !constantEqual(str(previous["value"]), revision) {

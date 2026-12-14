@@ -39,7 +39,7 @@ func TestBridgePathIsIndependentFromDNS(t *testing.T) {
 	p.Protocol, p.Transport, p.Obfs, p.ObfsPassword = "hysteria2", "udp", "salamander", "fixture-secret"
 	s.exec("INSERT INTO pools(id,interval_seconds,failure_threshold,recovery_threshold,automation_enabled,profile) VALUES('p',60,1,1,1,?)", s.encrypt(p))
 	s.exec("INSERT INTO targets(id,pool_id,ip) VALUES('bridge','p','1.1.1.1')")
-	cfg := bridgeConfig{"edge", "8.8.8.8", 8443, 443, "udp"}
+	cfg := bridgeConfig{"edge", "8.8.8.8", 8443, 443, "udp", ""}
 	configure := func() { call("PUT", "/api/targets/bridge/bridge", cfg) }
 	configure()
 	bridgePoll := func(id string) []any {
@@ -218,7 +218,7 @@ func TestBridgeAgentsListPollingAddress(t *testing.T) {
 	s := a.s
 	s.exec("INSERT INTO pools(id,interval_seconds,failure_threshold,recovery_threshold,automation_enabled) VALUES('p',60,1,1,1)")
 	s.exec("INSERT INTO targets(id,pool_id,ip) VALUES('t','p','1.1.1.1')")
-	call("PUT", "/api/targets/t/bridge", "", bridgeConfig{"assigned", "8.8.8.8", 443, 443, "tcp"})
+	call("PUT", "/api/targets/t/bridge", "", bridgeConfig{"assigned", "8.8.8.8", 443, 443, "tcp", ""})
 	call("POST", "/api/bridge/poll", "203.0.113.7", row{"agent_id": "edge", "control_ok": true})
 	call("POST", "/api/bridge/poll", "::ffff:198.51.100.4", row{"agent_id": "198.51.100.9", "control_ok": false})
 	s.exec("INSERT INTO managed_servers(id,host,port,username,host_key,created_at) VALUES('m','198.51.100.9',22,'root','k','2026-01-01')")
@@ -239,5 +239,110 @@ func TestBridgeAgentsListPollingAddress(t *testing.T) {
 	call("POST", "/api/bridge/poll", "203.0.113.8", row{"agent_id": "edge", "control_ok": true})
 	if got := call("GET", "/api/bridge/agents", "", nil).([]any)[2].(map[string]any)["address"]; got != "203.0.113.8" {
 		t.Fatalf("polling address was not refreshed: %v", got)
+	}
+}
+
+// Checkers probe the ingress of the bridge the user picked, not the target's IP: a pool
+// address may be the node itself while clients reach the bridge under another name.
+func TestBridgeIngressProbesTheBridgeAddress(t *testing.T) {
+	a, _ := panelTestApp(t)
+	request := func(method, path, realIP string, payload any) *httptest.ResponseRecorder {
+		t.Helper()
+		body, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := httptest.NewRequest(method, path, bytes.NewReader(body))
+		r.Header.Set("Authorization", "Bearer "+a.config.AgentToken)
+		r.AddCookie(&http.Cookie{Name: "dns_guard_session", Value: "test-session"})
+		r.Header.Set("X-Requested-With", "DNSGuard")
+		if realIP != "" {
+			r.Header.Set("X-Real-IP", realIP)
+		}
+		w := httptest.NewRecorder()
+		a.Handler().ServeHTTP(w, r)
+		return w
+	}
+	call := func(method, path string, payload any) row {
+		t.Helper()
+		w := request(method, path, "", payload)
+		var result row
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &result) != nil {
+			t.Fatalf("%s returned %d %s", path, w.Code, w.Body)
+		}
+		return result
+	}
+	s := a.s
+	s.exec("INSERT INTO pools(id,interval_seconds,failure_threshold,recovery_threshold,automation_enabled) VALUES('p',60,1,1,1)")
+	s.exec("INSERT INTO targets(id,pool_id,ip) VALUES('node','p','94.249.179.199')")
+	ingress := func() map[string]any {
+		t.Helper()
+		s.exec("UPDATE bridge_probes SET next_due=0")
+		jobs := call("POST", "/api/agent/poll", row{"agent_id": "ru", "version": "1.11.0", "control_ok": true})["bridge_jobs"].([]any)
+		for _, raw := range jobs {
+			if job := raw.(map[string]any); job["leg"] == nil {
+				return job
+			}
+		}
+		t.Fatalf("no ingress job in %v", jobs)
+		return nil
+	}
+	view := func() row { return a.targetView(a.target("node"))["bridge"].(row) }
+
+	cfg := bridgeConfig{"spaten", "94.249.179.199", 443, 443, "udp", "5.175.179.128"}
+	call("PUT", "/api/targets/node/bridge", cfg)
+	first := ingress()
+	if first["ip"] != "5.175.179.128" || first["port"] != float64(443) {
+		t.Fatalf("ingress probed %v instead of the bridge", first)
+	}
+	if got := view()["bridge_ip"]; got != "5.175.179.128" {
+		t.Fatalf("view shows bridge %v", got)
+	}
+	cfg.BridgeIP = "5.175.179.129"
+	call("PUT", "/api/targets/node/bridge", cfg)
+	if call("POST", "/api/bridge/result", row{"agent_id": "ru", "leg": "ingress", "job_id": first["job_id"], "reason": "ok"})["accepted"].(bool) {
+		t.Fatal("result for the previous bridge address accepted")
+	}
+	if got := ingress()["ip"]; got != "5.175.179.129" {
+		t.Fatalf("edited bridge address not probed: %v", got)
+	}
+	for _, bad := range []string{"10.0.0.1", "2001:db8::1", "bridge.example.com"} {
+		cfg.BridgeIP = bad
+		if w := request("PUT", "/api/targets/node/bridge", "", cfg); w.Code != 422 {
+			t.Fatalf("bridge_ip %q returned %d", bad, w.Code)
+		}
+	}
+
+	// Clients that do not send bridge_ip get the public address of the bridge agent.
+	request("POST", "/api/bridge/poll", "172.18.0.4", row{"agent_id": "proxied", "control_ok": true})
+	request("POST", "/api/bridge/poll", "45.128.60.167", row{"agent_id": "br00-finland", "control_ok": true})
+	for agent, want := range map[string]string{"proxied": "94.249.179.199", "br00-finland": "45.128.60.167", "unknown": "94.249.179.199"} {
+		call("PUT", "/api/targets/node/bridge", bridgeConfig{agent, "94.249.179.199", 443, 443, "udp", ""})
+		if got := view()["bridge_ip"]; got != want {
+			t.Fatalf("default bridge address for %s = %v, want %s", agent, got, want)
+		}
+	}
+	s.exec("INSERT INTO managed_servers(id,host,port,username,host_key,created_at) VALUES('m','5.175.179.128',22,'root','k','2026-01-01')")
+	call("PUT", "/api/targets/node/bridge", bridgeConfig{"5.175.179.128", "94.249.179.199", 443, 443, "udp", ""})
+	if got := view()["bridge_ip"]; got != "5.175.179.128" {
+		t.Fatalf("managed server address not used: %v", got)
+	}
+
+	// Diagnostics saved before bridge_ip existed move to the bridge and drop stale ingress results.
+	ingress()
+	s.exec("UPDATE bridge_configs SET bridge_ip=NULL")
+	s.exec("UPDATE bridge_probes SET checked=1,outcome='failure',reason='timeout'")
+	if got := view()["bridge_ip"]; got != "94.249.179.199" {
+		t.Fatalf("legacy view does not show the probed address: %v", got)
+	}
+	s.backfillBridgeAddresses()
+	if got := view()["bridge_ip"]; got != "5.175.179.128" {
+		t.Fatalf("legacy diagnostic not moved to the bridge: %v", got)
+	}
+	if s.one("SELECT 1 FROM bridge_probes WHERE leg='ingress'") != nil {
+		t.Fatal("ingress result for the old address survived the backfill")
+	}
+	if got := ingress()["ip"]; got != "5.175.179.128" {
+		t.Fatalf("backfilled bridge not probed: %v", got)
 	}
 }

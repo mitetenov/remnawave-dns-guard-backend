@@ -14,6 +14,9 @@ type bridgeConfig struct {
 	ServerPort  int    `json:"server_port"`
 	IngressPort int    `json:"ingress_port"`
 	Transport   string `json:"transport"`
+	// BridgeIP is the public address of the bridge in front of the node: checkers probe
+	// its ingress port there. It is not the target's IP, which may be the node itself.
+	BridgeIP string `json:"bridge_ip,omitempty"`
 }
 
 func (s *Store) initializeBridges() {
@@ -49,6 +52,42 @@ func (s *Store) initializeBridges() {
 	if !existing["address"] {
 		s.exec("ALTER TABLE bridge_observers ADD COLUMN address TEXT")
 	}
+	existing = map[string]bool{}
+	for _, column := range s.all("PRAGMA table_info(bridge_configs)") {
+		existing[str(column["name"])] = true
+	}
+	if !existing["bridge_ip"] {
+		s.exec("ALTER TABLE bridge_configs ADD COLUMN bridge_ip TEXT")
+	}
+}
+
+// backfillBridgeAddresses gives diagnostics saved before bridge_ip existed the address of
+// their bridge agent. Those probed the target's IP, which is wrong when the target is the
+// node behind the bridge. It runs after managed servers exist, since they name the address.
+func (s *Store) backfillBridgeAddresses() {
+	s.transaction(func() {
+		for _, cfg := range s.all("SELECT b.target_id,b.agent_id,t.ip FROM bridge_configs b JOIN targets t ON t.id=b.target_id WHERE b.bridge_ip IS NULL") {
+			ip := s.defaultBridgeIP(str(cfg["agent_id"]), str(cfg["ip"]))
+			s.exec("UPDATE bridge_configs SET bridge_ip=? WHERE target_id=?", ip, cfg["target_id"])
+			if ip != str(cfg["ip"]) {
+				s.exec("DELETE FROM bridge_probes WHERE target_id=? AND leg='ingress'", cfg["target_id"])
+			}
+		}
+	})
+}
+
+// defaultBridgeIP is the bridge address used when the UI does not send one: the public
+// IPv4 of the machine the bridge agent runs on, otherwise the target's IP as before.
+func (s *Store) defaultBridgeIP(agentID, targetIP string) string {
+	for _, server := range s.all("SELECT host FROM managed_servers ORDER BY created_at,id") {
+		if host := str(server["host"]); managedServerAgentID(host) == agentID && publicIPv4(host) {
+			return host
+		}
+	}
+	if observer := s.one("SELECT address FROM bridge_observers WHERE id=?", agentID); observer != nil && publicIPv4(str(observer["address"])) {
+		return str(observer["address"])
+	}
+	return targetIP
 }
 
 // bridgeAgentAddress is the address a bridge agent polls from. The bundled nginx replaces
@@ -117,7 +156,7 @@ func (s *Store) bridgeJobs(primaryLeg, agentID string, now float64, includeDirec
 	if capacity <= 0 {
 		return jobs
 	}
-	for _, task := range s.all(`SELECT d.target_id,d.leg,t.ip,b.server_ip,b.ingress_port,b.server_port,b.transport,p.interval_seconds,p.profile
+	for _, task := range s.all(`SELECT d.target_id,d.leg,COALESCE(b.bridge_ip,t.ip) bridge_ip,b.server_ip,b.ingress_port,b.server_port,b.transport,p.interval_seconds,p.profile
  FROM bridge_probes d JOIN bridge_configs b ON b.target_id=d.target_id
  JOIN targets t ON t.id=d.target_id JOIN pools p ON p.id=t.pool_id
  WHERE (d.leg=? OR (? AND d.leg='direct_node')) AND d.agent_id=? AND d.next_due<=? AND (d.job_id IS NULL OR d.lease_until<=?)
@@ -125,7 +164,7 @@ func (s *Store) bridgeJobs(primaryLeg, agentID string, now float64, includeDirec
  ORDER BY d.next_due,d.target_id,d.leg LIMIT ?`, primaryLeg, includeDirectNode, agentID, now, now, capacity) {
 		id := uid()
 		leg := str(task["leg"])
-		ip, port := task["ip"], task["ingress_port"]
+		ip, port := task["bridge_ip"], task["ingress_port"]
 		if leg != "ingress" {
 			ip, port = task["server_ip"], task["server_port"]
 		}
@@ -153,18 +192,22 @@ func (a *App) bridgeRoutes() {
 		var cfg bridgeConfig
 		bodyObject(w, r, &cfg, []string{"agent_id", "server_ip", "server_port", "ingress_port", "transport"})
 		if !agentPattern.MatchString(cfg.AgentID) || !textLength(cfg.AgentID, 1, 100) || !publicIPv4(cfg.ServerIP) ||
+			cfg.BridgeIP != "" && !publicIPv4(cfg.BridgeIP) ||
 			cfg.ServerPort < 1 || cfg.ServerPort > 65535 || cfg.IngressPort < 1 || cfg.IngressPort > 65535 || !oneOf(cfg.Transport, "tcp", "udp") {
 			invalid("bridge")
 		}
 		return a.withStore(func() any {
 			id := r.PathValue("id")
-			a.target(id)
+			target := a.target(id)
 			a.s.transaction(func() {
-				if a.s.one("SELECT 1 FROM bridge_configs WHERE target_id=? AND agent_id=? AND server_ip=? AND server_port=? AND ingress_port=? AND transport=?", id, cfg.AgentID, cfg.ServerIP, cfg.ServerPort, cfg.IngressPort, cfg.Transport) != nil {
+				if cfg.BridgeIP == "" {
+					cfg.BridgeIP = a.s.defaultBridgeIP(cfg.AgentID, str(target["ip"]))
+				}
+				if a.s.one("SELECT 1 FROM bridge_configs WHERE target_id=? AND agent_id=? AND server_ip=? AND server_port=? AND ingress_port=? AND transport=? AND bridge_ip=?", id, cfg.AgentID, cfg.ServerIP, cfg.ServerPort, cfg.IngressPort, cfg.Transport, cfg.BridgeIP) != nil {
 					return
 				}
 				a.s.exec("DELETE FROM bridge_configs WHERE target_id=?", id)
-				a.s.exec("INSERT INTO bridge_configs(target_id,agent_id,server_ip,server_port,ingress_port,transport) VALUES (?,?,?,?,?,?)", id, cfg.AgentID, cfg.ServerIP, cfg.ServerPort, cfg.IngressPort, cfg.Transport)
+				a.s.exec("INSERT INTO bridge_configs(target_id,agent_id,server_ip,server_port,ingress_port,transport,bridge_ip) VALUES (?,?,?,?,?,?,?)", id, cfg.AgentID, cfg.ServerIP, cfg.ServerPort, cfg.IngressPort, cfg.Transport, cfg.BridgeIP)
 			})
 			return row{"ok": true}
 		})
@@ -302,7 +345,11 @@ func (s *Store) addBridgeViews(targets []row, pool row, agents []row) {
 			continue
 		}
 		online := cfg["last_seen"] != nil && now-num(cfg["last_seen"]) <= controlFreshSeconds
-		target["bridge"] = row{"agent_id": cfg["agent_id"], "server_ip": cfg["server_ip"], "server_port": cfg["server_port"], "ingress_port": cfg["ingress_port"], "transport": cfg["transport"], "observer_online": online, "observer_healthy": online && truth(cfg["healthy"]), "ingress": []row{}, "direct_node": []row{}, "upstream": nil}
+		bridgeIP := cfg["bridge_ip"]
+		if bridgeIP == nil {
+			bridgeIP = target["ip"]
+		}
+		target["bridge"] = row{"agent_id": cfg["agent_id"], "bridge_ip": bridgeIP, "server_ip": cfg["server_ip"], "server_port": cfg["server_port"], "ingress_port": cfg["ingress_port"], "transport": cfg["transport"], "observer_online": online, "observer_healthy": online && truth(cfg["healthy"]), "ingress": []row{}, "direct_node": []row{}, "upstream": nil}
 	}
 	for _, probe := range s.all(`SELECT d.* FROM bridge_probes d JOIN targets t ON t.id=d.target_id WHERE t.pool_id=? ORDER BY d.agent_id`, pool["id"]) {
 		target := byID[str(probe["target_id"])]
