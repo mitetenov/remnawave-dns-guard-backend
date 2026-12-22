@@ -34,10 +34,13 @@ func TestManagedServerEnrollmentAndRoleRun(t *testing.T) {
 	write("identity", "private-ssh-key-for-test")
 	write("ansible/inventory/group_vars/all.yml", "role_default: common\n")
 	write("ansible/secrets/cloudflare.yml", "$ANSIBLE_VAULT;1.1;AES256\n6161\n")
-	write("ssh-keyscan", "#!/bin/sh\nprintf '%s\\n' 'host.example "+managedServerTestHostKey+"'\n")
+	write("ssh-keyscan", `#!/bin/sh
+if [ -f "${0%/*}/sshd-port" ]; then case " $* " in *" -p $(cat "${0%/*}/sshd-port") "*) ;; *) exit 1 ;; esac; fi
+`+"printf '%s\\n' 'host.example "+managedServerTestHostKey+"'\n")
 	write("ssh-keygen", "#!/bin/sh\nprintf '%s\\n' '"+managedServerTestHostKey+"'\n")
 	write("ssh", `#!/bin/sh
 set -eu
+args=" $* "
 mode=
 for arg do
  case "$arg" in
@@ -53,6 +56,9 @@ grep -Fq 'dns-guard-server ssh-ed25519' "$known_hosts"
 # A reinstalled server presents another host key.
 if [ -f "${0%/*}/server-host-key" ]; then grep -Fqx "dns-guard-server $(cat "${0%/*}/server-host-key")" "$known_hosts"; fi
 export HOME=${0%/*}/home
+if [ -f "${0%/*}/sshd-port" ]; then
+ case "$args" in *" -p $(cat "${0%/*}/sshd-port") "*) ;; *) echo 'Connection refused' >&2; exit 255 ;; esac
+fi
 if [ "$mode" = yes ] && [ -f "${0%/*}/ssh-failure" ]; then cat "${0%/*}/ssh-failure" >&2; exit 255; fi
 case "$mode" in
  no)
@@ -78,6 +84,7 @@ for playbook do :; done
 case "$playbook" in */playbooks/role.yml) ;; *) exit 1 ;; esac
 test -f "${playbook%/*}/../secrets/cloudflare.yml"
 cp "$PWD/group_vars/all.yml" "${0%/*}/run-group-vars.yml"
+if [ -f "${0%/*}/next-sshd-port" ]; then mv "${0%/*}/next-sshd-port" "${0%/*}/sshd-port"; fi
 `)
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("ANSIBLE_REPO_DIR", repo)
@@ -190,6 +197,32 @@ cp "$PWD/group_vars/all.yml" "${0%/*}/run-group-vars.yml"
 		t.Fatal(err)
 	}
 	checkSSH(true, nil)
+	// sshd moves to the managed port: the check finds it there and stores the port.
+	storedPort := func() int { return int(num(app.s.one("SELECT port FROM managed_servers WHERE id=?", id)["port"])) }
+	write("sshd-port", "22222")
+	app.s.exec("INSERT INTO managed_servers (id,host,port,username,host_key,created_at) VALUES ('twin','host.example',22222,'ubuntu','key','')")
+	checkSSH(false, "SSH переехал на порт 22222, и сервер с этим портом уже добавлен отдельно")
+	app.s.exec("DELETE FROM managed_servers WHERE id='twin'")
+	if storedPort() != 2222 {
+		t.Fatalf("port taken from another server: %d", storedPort())
+	}
+	checkSSH(true, nil)
+	if storedPort() != 22222 {
+		t.Fatalf("port after the move: %d", storedPort())
+	}
+	// A reinstalled server is back on port 22: the host key reset finds and stores it.
+	write("sshd-port", "22")
+	if got := post("/api/servers/host-key", row{"address": "host.example:22222"}); got.Code != http.StatusOK {
+		t.Fatalf("host key scan of a moved server: %d %s", got.Code, got.Body)
+	}
+	if got := post("/api/servers/host-key", row{"address": "new.example:22222"}); got.Code != http.StatusBadGateway {
+		t.Fatalf("host key scan of an unknown server used another port: %d %s", got.Code, got.Body)
+	}
+	if got := resetHostKey("/api/servers/"+id+"/host-key", reinstalledHostKey); got.Code != http.StatusOK || !strings.Contains(got.Body.String(), `"port":22,`) {
+		t.Fatalf("host key reset of a moved server: %d %s", got.Code, got.Body)
+	}
+	// The role run below moves sshd again.
+	write("next-sshd-port", "22222")
 	if got := request(http.MethodGet, "/api/servers/missing/ssh"); got.Code != http.StatusNotFound {
 		t.Fatalf("SSH availability of an unknown server: %d %s", got.Code, got.Body)
 	}
@@ -215,6 +248,12 @@ cp "$PWD/group_vars/all.yml" "${0%/*}/run-group-vars.yml"
 			t.Fatalf("rollup: %d %s", got.Code, got.Body)
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+	if storedPort() != 22222 {
+		t.Fatalf("port after a run that moved sshd: %d", storedPort())
+	}
+	if err := os.Remove(filepath.Join(dir, "sshd-port")); err != nil {
+		t.Fatal(err)
 	}
 	vars, err := os.ReadFile(filepath.Join(dir, "run-vars.json"))
 	if err != nil || strings.Contains(string(vars), password) || !strings.Contains(string(vars), `"ansible_become":true`) ||

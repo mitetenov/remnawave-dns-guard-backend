@@ -104,17 +104,19 @@ func registerManagedServerSSH(ctx context.Context, store *Store, address managed
 }
 
 // verifyManagedServerHostKey checks a replacement host key with a fresh public-key login
-// that trusts only that key, before it replaces the pinned one.
-func verifyManagedServerHostKey(ctx context.Context, store *Store, address managedServerAddress, username, hostKey string) error {
+// that trusts only that key, before it replaces the pinned one. It returns the port that
+// accepted the login: a reinstalled server is back on the default port.
+func verifyManagedServerHostKey(ctx context.Context, store *Store, address managedServerAddress, username, hostKey string) (int, error) {
 	work, err := newManagedServerAnsible(store).createAnsibleWorkspace(ctx, managedServerHostAlias+" "+hostKey+"\n")
 	if err != nil {
-		return errors.New("не удалось подготовить SSH-ключ Ansible")
+		return 0, errors.New("не удалось подготовить SSH-ключ Ansible")
 	}
 	defer os.RemoveAll(work)
-	if err := managedServerKeyLogin(ctx, work, address, username); err != nil {
-		return errors.New("не удалось войти по SSH-ключу с новым ключом хоста. Проверьте отпечаток и доступ к серверу")
+	port, err := locateManagedServerSSH(ctx, work, address, username)
+	if err != nil {
+		return 0, errors.New("не удалось войти по SSH-ключу с новым ключом хоста. Проверьте отпечаток и доступ к серверу")
 	}
-	return nil
+	return port, nil
 }
 
 // managedServerKeyLogin runs `true` over SSH with the workspace login key and pinned host key.
