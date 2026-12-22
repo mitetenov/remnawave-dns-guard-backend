@@ -186,6 +186,8 @@ func (m *managedServerRuns) start(id string, request managedServerRunRequest) an
 		}
 		close(stop)
 		<-following
+		// The run may have moved sshd to another port; the next run has to know it.
+		_, _ = m.a.checkManagedServerSSH(m.ctx, id)
 		m.a.withStore(func() any {
 			m.a.s.exec(`UPDATE managed_servers SET run_status=?,run_error=NULLIF(?,''),run_finished_at=?,run_log=? WHERE id=?`,
 				status, detail, iso(time.Now()), m.a.s.cipher.encrypt([]byte(log.text())), id)

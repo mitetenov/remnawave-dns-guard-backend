@@ -126,9 +126,20 @@ func (a *App) managedServerRoutes() {
 		if !valid {
 			invalid("address")
 		}
-		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
 		defer cancel()
 		key, err := scanManagedServerHostKey(ctx, address)
+		if err != nil && a.withStore(func() any {
+			return a.s.one("SELECT id FROM managed_servers WHERE host=? AND port=?", address.host, address.port) != nil
+		}).(bool) {
+			// The host key reset of a server whose sshd has moved since it was stored.
+			for _, port := range managedServerOtherPorts(address.port) {
+				if other, otherErr := scanManagedServerHostKey(ctx, managedServerAddress{address.host, port}); otherErr == nil {
+					key, err = other, nil
+					break
+				}
+			}
+		}
 		if err != nil {
 			fail(http.StatusBadGateway, err.Error())
 		}
@@ -160,15 +171,19 @@ func (a *App) managedServerRoutes() {
 			}
 			return nil
 		})
-		ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 		defer cancel()
 		address := managedServerAddress{str(server["host"]), int(num(server["port"]))}
-		if err := verifyManagedServerHostKey(ctx, a.s, address, str(server["username"]), hostKey); err != nil {
+		port, err := verifyManagedServerHostKey(ctx, a.s, address, str(server["username"]), hostKey)
+		if err != nil {
 			fail(http.StatusBadGateway, err.Error())
 		}
 		return a.withStore(func() any {
+			if a.s.one("SELECT id FROM managed_servers WHERE host=? AND port=? AND username=? AND id<>?", address.host, port, server["username"], id) != nil {
+				fail(http.StatusConflict, "Сервер с этим адресом и логином уже добавлен")
+			}
 			// A run that started during the check keeps the key it was started with.
-			if changed, _ := a.s.exec(`UPDATE managed_servers SET host_key=? WHERE id=? AND (run_status IS NULL OR run_status<>'running')`, hostKey, id).RowsAffected(); changed == 0 {
+			if changed, _ := a.s.exec(`UPDATE managed_servers SET host_key=?,port=? WHERE id=? AND (run_status IS NULL OR run_status<>'running')`, hostKey, port, id).RowsAffected(); changed == 0 {
 				fail(http.StatusConflict, "на этом сервере уже выполняется Ansible")
 			}
 			return a.s.one("SELECT "+managedServerPublicColumns+" FROM managed_servers WHERE id=?", id)
