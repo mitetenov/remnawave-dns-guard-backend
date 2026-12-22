@@ -1,6 +1,7 @@
 package guard
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -117,13 +118,26 @@ func verifyManagedServerHostKey(ctx context.Context, store *Store, address manag
 }
 
 // managedServerKeyLogin runs `true` over SSH with the workspace login key and pinned host key.
+// Its error is a message for the panel that names the reason when ssh reports a known one.
 func managedServerKeyLogin(ctx context.Context, work string, address managedServerAddress, username string) error {
 	args := append(pinnedSSHOptions(filepath.Join(work, "known_hosts"), managedServerHostAlias, 1, "yes", ""),
 		"-T", "-p", strconv.Itoa(address.port), "-l", username, "-o", "ConnectTimeout=8", "-o", "ClearAllForwardings=yes",
 		"-i", filepath.Join(work, "login_key"), "-o", "PreferredAuthentications=publickey", "--", address.host, "true")
 	cmd := ansibleCommand(ctx, "ssh", args...)
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "LC_ALL=C"}
-	return cmd.Run()
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		switch output := stderr.String(); {
+		case strings.Contains(output, "Host key verification failed"):
+			return errors.New("ключ SSH-хоста не совпадает с закреплённым")
+		case strings.Contains(output, "Permission denied"):
+			return errors.New("сервер отклонил вход по SSH-ключу")
+		default:
+			return errors.New("нет соединения с сервером")
+		}
+	}
+	return nil
 }
 
 func managedServerAskpass(ctx context.Context, work, password string) ([]string, func(), error) {

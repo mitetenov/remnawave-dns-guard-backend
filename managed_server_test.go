@@ -53,6 +53,7 @@ grep -Fq 'dns-guard-server ssh-ed25519' "$known_hosts"
 # A reinstalled server presents another host key.
 if [ -f "${0%/*}/server-host-key" ]; then grep -Fqx "dns-guard-server $(cat "${0%/*}/server-host-key")" "$known_hosts"; fi
 export HOME=${0%/*}/home
+if [ "$mode" = yes ] && [ -f "${0%/*}/ssh-failure" ]; then cat "${0%/*}/ssh-failure" >&2; exit 255; fi
 case "$mode" in
  no)
   test "$auth" = password,keyboard-interactive
@@ -166,6 +167,31 @@ cp "$PWD/group_vars/all.yml" "${0%/*}/run-group-vars.yml"
 		!strings.Contains(got.Body.String(), `"id":"`+id+`"`) || strings.Contains(got.Body.String(), "host_key") ||
 		storedHostKey() != reinstalledHostKey {
 		t.Fatalf("host key reset: %d %s", got.Code, got.Body)
+	}
+	checkSSH := func(available bool, reason any) {
+		t.Helper()
+		got := request(http.MethodGet, "/api/servers/"+id+"/ssh")
+		var result row
+		if got.Code != http.StatusOK || json.Unmarshal(got.Body.Bytes(), &result) != nil || result["available"] != available ||
+			result["error"] != reason || str(result["checked_at"]) == "" {
+			t.Fatalf("SSH availability: %d %s", got.Code, got.Body)
+		}
+	}
+	checkSSH(true, nil)
+	for output, reason := range map[string]string{
+		"Host key verification failed.":                          "ключ SSH-хоста не совпадает с закреплённым",
+		"ubuntu@host.example: Permission denied (publickey).":    "сервер отклонил вход по SSH-ключу",
+		"ssh: connect to host host.example port 2222: timed out": "нет соединения с сервером",
+	} {
+		write("ssh-failure", output+"\n")
+		checkSSH(false, reason)
+	}
+	if err := os.Remove(filepath.Join(dir, "ssh-failure")); err != nil {
+		t.Fatal(err)
+	}
+	checkSSH(true, nil)
+	if got := request(http.MethodGet, "/api/servers/missing/ssh"); got.Code != http.StatusNotFound {
+		t.Fatalf("SSH availability of an unknown server: %d %s", got.Code, got.Body)
 	}
 	if got := post("/api/servers/"+id+"/ansible", row{"role": "../setup"}); got.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("invalid role: %d %s", got.Code, got.Body)

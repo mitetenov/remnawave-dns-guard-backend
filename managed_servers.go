@@ -103,6 +103,7 @@ func (a *App) managedServerRoutes() {
 		return roles
 	})
 	a.managedServerLogRoute()
+	a.managedServerAvailabilityRoute()
 	a.route("GET /api/servers/playbooks", "ui", func(w http.ResponseWriter, r *http.Request) any {
 		w.Header().Set("Cache-Control", "no-store")
 		playbooks, err := managedServerPlaybooks(newManagedServerAnsible(a.s).repoDir)
